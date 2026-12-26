@@ -32,16 +32,12 @@ soft combining): a CpmSpec quacks like a config.SubmodeSpec there. Burst:
   mid block and both copies (find_mid). A short burst's second copy sits
   after its data, so each word is read at its own rows.
 
-Wide-bin grids (WIDE_GRIDS: Grid.L sub-windows a symbol, tones still
-`rate` apart; the energies are the sub-windows' summed): toolbox entries,
-found by name only, never searched, offered or recommended by default
-(DATA2G_CPM_ONAIR puts them on air, studies). `Grid.rate` is the tone
+Wide-bin grids (c8w50: Grid.L sub-windows a symbol, tones still `rate`
+apart; the energies are the sub-windows' summed). `Grid.rate` is the tone
 spacing everywhere; the symbol rate is `Grid.baud` (the same for the
-on-air grids).
+other grids).
 
-Native: native/core/cpm (grids and specs compiled in, tables::CPM_*; the
-wide grids tables::CPM_WIDE_*, on air as cpm::grids() reads
-DATA2G_CPM_ONAIR).
+Native: native/core/cpm (grids and specs compiled in, tables::CPM_*).
 Parity: tests/test_native_cpm.py; under `pytest --native`
 tests/native_subs/cpm.py substitutes by name, private _energies, _shares
 and _peak_ratio included.
@@ -79,7 +75,7 @@ class Grid:
     center: float = 1500.0
     bp: float = 50.0  # nominal margin beyond the outer tones, Hz: the width the caps judge (TX_FILTERS: the TX's)
     clip_db: float = 0.0  # clip-and-filter headroom
-    # Wide bins, long symbols (WIDE_GRIDS): a symbol is L sub-windows of 1 / rate, so the tones stay `rate` apart
+    # Wide bins, long symbols (c8w50): a symbol is L sub-windows of 1 / rate, so the tones stay `rate` apart
     # while the symbol rate is rate / L; the receiver sums the sub-windows' energies, less the first `guard`
     L: int = 1
     guard: int = 0
@@ -114,36 +110,18 @@ class Grid:
         return self.m * self.rate + 2 * self.bp
 
 
-class _Toolbox(dict):
-    """The on-air entries, which are all that iteration, len and `in` see
-    (the receiver's search, the shifter's modes, the native tables); a
-    lookup by name finds the toolbox entries too (WIDE_*)."""
-
-    def __init__(self, items, extra):
-        super().__init__(items)
-        self.extra = extra
-
-    def __missing__(self, key):
-        return self.extra[key]
-
-
 # Wide bins, long symbols (2026-11-23, scripts/fast_fading_study.py, scripts/wide_fsk_study.py): tones `rate`
 # apart, symbols L / rate long, a tone's energy the sum over its L sub-windows' (a noncoherent sum: the tone may
 # turn or fade within the symbol, and a bin is L times wider than the symbol rate needs).
-# c8w50 is an on-air grid in GRIDS/SPECS/CTL; c16w125 stays dormant in WIDE_GRIDS (available by name for scripts
-# and tests, never searched, offered or recommended on air). Native: tables::CPM_WIDE_* (generated/cpm_wide.cpp).
-WIDE_GRIDS = {g.name: g for g in [
-    # c32r62's 2000 Hz at its symbol rate with half the tones, each bin twice as wide: mutual information 0.8-0.99
-    # of 250 bps on 2 / 4 ms to 30 Hz / 7 ms alike (dormant: no session role yet)
-    Grid("c16w125", 16, 125.0, bp=150.0, L=2),
-]}
-GRIDS = _Toolbox({g.name: g for g in [
+# c16w125 (16 x 125 Hz, 2 sub-windows) was dropped 2026-12-14: its 10% points sat on the line between fsk32r62
+# r1/3 and r1/2 on every channel, its one win (60 Hz Doppler) out of the floor front's reach (runs/w125).
+GRIDS = {g.name: g for g in [
     Grid("c16r25", 16, 25.0),  # 400 Hz of tones: a 500 Hz segment
     Grid("c8r50", 8, 50.0),  # the same
     Grid("c32r62", 32, 62.5, bp=150.0),  # 2000 Hz of tones, 2300 Hz wide (the 2400 Hz cap)
     # c8r50's tones at c16r25's symbol rate (500 Hz): 0.9-1.0 of 75 bps at 30 Hz / 7 ms (reuses GF(8) codes)
     Grid("c8w50", 8, 50.0, L=2, hdr=12),
-]}, WIDE_GRIDS)
+]}
 
 
 @dataclass(frozen=True)
@@ -178,7 +156,6 @@ TX_FILTERS = {
     "c16r25": (TxFilter(75.0, 0.2, 6), TxFilter(150.0, 0.1, 6), TxFilter(150.0, 0.1, 6)),
     "c8r50": (TxFilter(75.0, 0.2, 6), TxFilter(150.0, 0.1, 6), TxFilter(150.0, 0.1, 6)),
     "c32r62": (TxFilter(200.0, 0.1, 6),) * 3,
-    "c16w125": (TxFilter(200.0, 0.1, 6),) * 3,  # c32r62's segment
     "c8w50": (TxFilter(75.0, 0.2, 6), TxFilter(150.0, 0.1, 6), TxFilter(150.0, 0.1, 6)),  # c8r50's tones
 }
 
@@ -233,18 +210,13 @@ def _grid_name(g: Grid) -> str:
 
 
 _GF_OF = {16: "fsk16r25", 8: "fsk8r50"}  # a wide grid's data codes: the on-air grid's of as many tones
-WIDE_SPECS = {s.name: s for g in WIDE_GRIDS.values() for s in (
-    CpmSpec(f"{_grid_name(g)}-r1/3", g.name, 0, "gf", 320, DATA_N, gf=f"{_GF_OF[g.m]}-r1/3"),
-    CpmSpec(f"{_grid_name(g)}-r1/2", g.name, 1, "gf", 480, DATA_N, gf=f"{_GF_OF[g.m]}-r1/2"),
-)}
-WIDE_CTL = {g.name: CpmSpec(f"{_grid_name(g)}-ctl", g.name, -1, "polar", CTL_K, CTL_N) for g in WIDE_GRIDS.values()}
 # c32r62's third data mode (2026-11-23, scripts/fast_fading_study.py): header index 4 (6 duplicated).
 # Appended last in SPECS so existing CPM recommendation codes keep their indices.
-SPECS = _Toolbox({s.name: s for g in GRIDS.values() for s in (
+SPECS = {s.name: s for g in GRIDS.values() for s in (
     CpmSpec(f"{_grid_name(g)}-r1/3", g.name, 0, "gf", 320, DATA_N, gf="" if g.L == 1 else f"{_GF_OF[g.m]}-r1/3"),
     CpmSpec(f"{_grid_name(g)}-r1/2", g.name, 1, "gf", 480, DATA_N, gf="" if g.L == 1 else f"{_GF_OF[g.m]}-r1/2"),
-)} | {"fsk32r62-r2/3": CpmSpec("fsk32r62-r2/3", "c32r62", 4, "gf", 640, DATA_N)}, WIDE_SPECS)
-CTL = _Toolbox({g: CpmSpec(f"{_grid_name(GRIDS[g])}-ctl", g, -1, "polar", CTL_K, CTL_N) for g in GRIDS}, WIDE_CTL)
+)} | {"fsk32r62-r2/3": CpmSpec("fsk32r62-r2/3", "c32r62", 4, "gf", 640, DATA_N)}
+CTL = {g: CpmSpec(f"{_grid_name(GRIDS[g])}-ctl", g, -1, "polar", CTL_K, CTL_N) for g in GRIDS}
 
 
 # Locks (cpm-acq-gap, 2026-10-26; scripts/cpm_floor_study.py's stage arms,
@@ -266,11 +238,11 @@ CTL = _Toolbox({g: CpmSpec(f"{_grid_name(GRIDS[g])}-ctl", g, -1, "polar", CTL_K,
 # locks on noise, OFDM and other grids (old: 2 on other grids), 4 on two
 # stations' own-grid traffic (old: 25). The margins: a strong front once
 # carried a faded copy's wrong word (0.1-1 apart) past the floor.
-SYNC_THRESHOLD = {"c16r25": 0.07, "c8r50": 0.12, "c32r62": 0.05, "c16w125": 0.07, "c8w50": 0.11}
-MID_THRESHOLD = {"c16r25": 0.14, "c8r50": 0.20, "c32r62": 0.07, "c16w125": 0.11, "c8w50": 0.20}
-LOCK_LLR = {"c16r25": (24.0, 22.0), "c8r50": (24.0, 22.0), "c32r62": (24.0, 22.0), "c16w125": (24.0, 22.0),
+SYNC_THRESHOLD = {"c16r25": 0.07, "c8r50": 0.12, "c32r62": 0.05, "c8w50": 0.11}
+MID_THRESHOLD = {"c16r25": 0.14, "c8r50": 0.20, "c32r62": 0.07, "c8w50": 0.20}
+LOCK_LLR = {"c16r25": (24.0, 22.0), "c8r50": (24.0, 22.0), "c32r62": (24.0, 22.0),
             "c8w50": (24.0, 22.0)}
-MID_LLR = {"c16r25": 24.0, "c8r50": 24.0, "c32r62": 24.0, "c16w125": 24.0, "c8w50": 24.0}
+MID_LLR = {"c16r25": 24.0, "c8r50": 24.0, "c32r62": 24.0, "c8w50": 24.0}
 # (the wide grids, scripts/wide_fsk_study.py cal, 600 noise hops: coarse medians front 0.073 / 0.112, mid 0.081 /
 # 0.142, the mid floors 1.4x as the others'; largest header scores 14-17 as the on-air grids', so their gates)
 HDR_MARGIN = (8.0, 4.0)  # the read word's LLR over the runner-up's: one copy, both
@@ -283,7 +255,7 @@ LEAK_K = 0.5
 CTL_SQ = 0.15
 LEAK_Z = 2.0
 LLR_EPS = 0.02  # tone_llr's outlier share: a row whose tone the model rejects costs at most -ln(EPS)
-WAIT_LLR = {"c16r25": 0.0, "c8r50": 0.0, "c32r62": 0.0, "c16w125": 0.0, "c8w50": 0.0}  # a front waits for its second copy from this LLR
+WAIT_LLR = {"c16r25": 0.0, "c8r50": 0.0, "c32r62": 0.0, "c8w50": 0.0}  # a front waits for its second copy from this LLR
 # An early lock (front + header copy 1) is looked at again once its mid block
 # and second header copy are in: confirm() under this, the burst is not
 # there (the streaming Receiver lets it go). The lock was never checked
@@ -302,7 +274,7 @@ CONFIRM_LLR = -2.0
 
 
 def grid_specs(grid: str) -> list:
-    return [s for s in {**SPECS, **WIDE_SPECS}.values() if s.grid == grid]
+    return [s for s in SPECS.values() if s.grid == grid]
 
 
 # --- sync patterns -------------------------------------------------------------------
@@ -342,11 +314,9 @@ def costas(m: int) -> tuple:
 # This front is searched instead (scripts/c8r50_front_search.py, protocol
 # 13's header words): each tone 3 times, every other placement and whole-bin
 # shift at most 5 of 24 on itself, 6 with a header after it.
-# The wide grids' (scripts/wide_fsk_study.py front): c16w125's Costas array is 0.26 s of its 16 ms symbols and
-# c8w50's 6 symbols; 28 and 16 symbols, tones used evenly, at most 2 coincidences with themselves at any other
+# c8w50's (scripts/wide_fsk_study.py front): its Costas array is 6 symbols; 16 symbols, tones used evenly, at most 2 coincidences with themselves at any other
 # time shift and whole-bin shift within +-150 Hz.
 FRONTS = {"c8r50": (2, 1, 1, 3, 7, 7, 3, 6, 6, 4, 3, 6, 0, 5, 4, 0, 7, 0, 2, 1, 2, 5, 4, 5),
-          "c16w125": (9, 3, 5, 9, 2, 8, 13, 4, 0, 5, 2, 15, 8, 11, 10, 6, 7, 3, 14, 10, 12, 0, 1, 11, 6, 4, 1, 7),
           "c8w50": (4, 3, 3, 6, 7, 7, 1, 0, 5, 0, 5, 1, 2, 6, 4, 2)}
 
 
@@ -549,16 +519,16 @@ def to_tones(g: Grid, bits: np.ndarray) -> np.ndarray:
     return _gray(g.m)[idx]
 
 
-def tones(g: Grid, sym: np.ndarray, glide: float = 0.0) -> np.ndarray:
+def tones(g: Grid, sym: np.ndarray, glide: float = 0.0, offset_hz: float = 0.0) -> np.ndarray:
     """Tone indices -> constant-envelope audio (unit RMS), phase continuous;
-    `glide`: TxFilter.glide."""
+    `glide`: TxFilter.glide; `offset_hz`: every tone that much higher."""
     T = g.T
     a = np.repeat(sym.astype(float), T)
     n = int(glide * T)
     if n > 1:
         w = np.hanning(n + 2)[1:-1]
         a = np.convolve(np.pad(a, n, mode="edge"), w / w.sum(), mode="same")[n:-n]
-    x = np.sqrt(2) * np.cos(2 * np.pi * np.cumsum(g.f0 + a * g.rate) / FS)
+    x = np.sqrt(2) * np.cos(2 * np.pi * np.cumsum(g.f0 + offset_hz + a * g.rate) / FS)
     n_ramp = int(RAMP_S * FS)
     ramp = (1 - np.cos(np.pi * (np.arange(n_ramp) + 0.5) / n_ramp)) / 2
     x[:n_ramp] *= ramp
@@ -743,7 +713,6 @@ PRESENCE = {
     "c8r50": (0.1014, 0.1923),
     "c32r62": (0.1518, 0.0),
     "c8w50": (0.0956, 0.1157),
-    "c16w125": (0.1255, 0.1058),
 }
 PRESENCE_MIN_S = 1.0
 PRESENCE_PHASES = 4  # symbol timings presence tries, T / 4 apart (CoarseTrack's)
@@ -1325,11 +1294,56 @@ SPREAD_EXCESS_FIT = 0.05
 # with multipath the far tones fade apart whatever the rate.
 SPREAD_NEAR_S = (0.08, 0.16)
 SPREAD_NEAR_Z = 2.0
+# Past what the energies resolve (no fit, not slow by the near tones, or a
+# fit at SPREAD_MAX_HZ), the complex bins read on (#427): with h = 1 every
+# symbol starts at the same carrier phase, so each row's winning-tone bin
+# (receive's Z), with coh_metric's timing ramp taken out (_tone_delta), is
+# the channel itself, and its lag correlation is the channel's, not the
+# square of it as the energies' is: exp(-2 pi^2 sigma^2 (k T)^2) for a
+# Gaussian Doppler of 2 sigma Hz. scripts/cpm_fast_spread.py (7 ms two paths,
+# 0-20 dB, 60 seeds, decided tones), median: c32r62 15 / 20 / 30 / 45 Hz
+# 14-16 / 19-20 / 29-30 / 35 (12 before); c8r50 16 / 24 / 28 / 32-33;
+# c16r25 (40 ms symbols) 14-16 past 15 Hz, else SPREAD_FAST_MAX_HZ. Under
+# 10 Hz c32r62 and c8r50 read as before (c16r25: 2-10% of 5 Hz bursts moved). Floored at
+# SPREAD_FAST_MIN_HZ, so that what read SPREAD_MAX_HZ still reads fast to the
+# shifter's robust mode (policy.ROBUST_FAST_SPREAD_HZ, ROBUST_START_SPREAD_HZ:
+# 6 Hz); SPREAD_FAST_MAX_HZ where no lag holds up. Without Z (a wide grid: its
+# rows are sub-windows) SPREAD_MAX_HZ as before.
+SPREAD_FAST_LAGS = 4
+SPREAD_FAST_MIN_HZ = 6.0
+SPREAD_FAST_MAX_HZ = 40.0
+
+
+def fast_spread(g: Grid, Z: np.ndarray) -> float:
+    """Doppler spread (2 sigma, Hz) from each row's winning-tone bin of Z (rows x tones, complex):
+    a fit of log |c(k)| = -b k^2 through the origin over the lags whose correlation holds up."""
+    n = len(Z)
+    if n < SPREAD_MIN_SYMS or Z.shape[1] < 2:
+        return SPREAD_FAST_MAX_HZ
+    P = np.abs(Z) ** 2
+    w = P.argmax(axis=1)
+    h = Z[np.arange(n), w]
+    # each bin's phase also turns with its tone (coh_metric's timing ramp, delta): taken out
+    h = h * np.exp(2j * np.pi * _tone_delta(w, P[np.arange(n), w], h)[0] * w)
+    n0 = np.median(np.sort(P, axis=1)[:, :-1]) / _noise_median(1)
+    p = float(np.mean(np.abs(h) ** 2))
+    s = p - n0
+    if s <= 0:
+        return SPREAD_FAST_MAX_HZ
+    c = np.array([abs(np.mean(h[k:] * np.conj(h[:n - k]))) for k in range(1, SPREAD_FAST_LAGS + 1)])
+    m = 0
+    while m < SPREAD_FAST_LAGS and c[m] > SPREAD_SIG / np.sqrt(n) * p:
+        m += 1
+    if m == 0:
+        return SPREAD_FAST_MAX_HZ
+    x = np.arange(1, m + 1, dtype=np.float64) ** 2
+    b = -float(np.sum(x * np.log(np.minimum(c[:m] / s, 1.0)))) / float(np.sum(x * x))
+    return float(np.clip(np.sqrt(2 * max(b, 0.0)) * g.baud / np.pi, SPREAD_FAST_MIN_HZ, SPREAD_FAST_MAX_HZ))
 
 
 def _near_lags(g: Grid) -> range:
     """SPREAD_NEAR_S in symbols (c16r25: 2-4, c8r50: 4-8, c32r62: 5-10; a wide
-    grid's at its symbol rate, g.baud: c8w50 2-4, c16w125 5-10)."""
+    grid's at its symbol rate, g.baud: c8w50 2-4)."""
     return range(max(1, int(np.ceil(SPREAD_NEAR_S[0] * g.baud - 1e-9))), int(np.floor(SPREAD_NEAR_S[1] * g.baud + 1e-9)) + 1)
 
 
@@ -1344,13 +1358,14 @@ def _slow_by_near_tones(g: Grid, t: np.ndarray, v: float, tones: np.ndarray) -> 
     return n > 0 and v > 0 and num / n / v * np.sqrt(n) > SPREAD_NEAR_Z
 
 
-def spread(g: Grid, top: np.ndarray, n0: float, tones: np.ndarray | None = None) -> float:
+def spread(g: Grid, top: np.ndarray, n0: float, tones: np.ndarray | None = None, Z: np.ndarray | None = None) -> float:
     """Doppler spread (2 sigma, Hz) from per-symbol energies (noise n0 per
     bin): a least-squares fit of log c(k) = a - b k^2 (Gaussian Doppler:
     c(k) = A exp(-(2 pi sigma k T)^2)) over the lags 1.. whose
     autocovariance c(k) holds up; with none, too fast or no fading, by the
     excess variance, unless the symbols on the same or adjacent tones
-    (`tones`: each symbol's winning tone) say slow: then unmeasured."""
+    (`tones`: each symbol's winning tone) say slow: then unmeasured. Too
+    fast: fast_spread's reading of the complex bins Z, if given."""
     n = len(top)
     if n < SPREAD_MIN_SYMS:
         return UNMEASURED_SPREAD_HZ
@@ -1367,18 +1382,24 @@ def spread(g: Grid, top: np.ndarray, n0: float, tones: np.ndarray | None = None)
     if m < 2:
         if excess < SPREAD_EXCESS_MIN:
             return 0.0
-        return UNMEASURED_SPREAD_HZ if tones is not None and _slow_by_near_tones(g, t, v, tones) else SPREAD_MAX_HZ
+        if tones is not None and _slow_by_near_tones(g, t, v, tones):
+            return UNMEASURED_SPREAD_HZ
+        return fast_spread(g, Z) if Z is not None else SPREAD_MAX_HZ
     x = np.arange(1, m + 1, dtype=np.float64) ** 2
     y = np.log(c[:m])
     mx, my = np.mean(x), np.mean(y)
     b = -np.sum((x - mx) * (y - my)) / np.sum((x - mx) ** 2)
-    return float(min(np.sqrt(max(b, 0.0)) * g.baud / np.pi, SPREAD_MAX_HZ))
+    hz = float(np.sqrt(max(b, 0.0)) * g.baud / np.pi)
+    if hz >= SPREAD_MAX_HZ:  # at the energies' limit: the bins, if given (c32r62 15 Hz read 12 half the time)
+        return fast_spread(g, Z) if Z is not None else SPREAD_MAX_HZ
+    return hz
 
 
-def measure(g: Grid, E: np.ndarray, n_sym: int) -> dict:
+def measure(g: Grid, E: np.ndarray, n_sym: int, Z: np.ndarray | None = None) -> dict:
     """The gear shifter's measurements, as arq.phy.measure gives them for
     OFDM: SNR in the 2500 Hz reference, Doppler spread (spread(), from the
-    winning tone's energy over time), and `snr`, per symbol, from the
+    winning tone's energy over time; past what that resolves, from receive's
+    complex bins Z if given: fast_spread), and `snr`, per symbol, from the
     winning tone's energy over the noise bins (phy.measure makes the
     effective-MI features of it). With a carrier (tone_floors), snr_est
     reads the tones scaled down to the quietest quarter's floor, Es back up
@@ -1405,7 +1426,8 @@ def measure(g: Grid, E: np.ndarray, n_sym: int) -> dict:
         Ew = E * r
         n0w = max(np.median(np.sort(Ew, axis=1)[:, :-1]) / _noise_median(k), 1e-300)
         es_n0 = max(float(np.mean(Ew.max(axis=1)) / k - n0w) / float(np.mean(r)), 1e-12) / n0w
-    return dict(snr_est=10 * np.log10(es_n0 * g.rate / SNR_REF_BW_HZ), spread_est=spread(g, top, n0, E.argmax(axis=1)),
+    sp = spread(g, top, n0, E.argmax(axis=1), Z if k == 1 else None)
+    return dict(snr_est=10 * np.log10(es_n0 * g.rate / SNR_REF_BW_HZ), spread_est=sp,
                 delay_est_ms=0.0, headroom=0.0, frames=max(1.0, n_sym * g.T / FRAME_SAMPLES), snr=snr)
 
 
@@ -1682,12 +1704,11 @@ COH_HDR_W = 4  # the header's (front + copy: ~22 rows)
 # The wide grids: rows are sub-windows (each starts at the same carrier phase too: a tone turns whole cycles in
 # 1 / rate), so the channel is tracked across a symbol's sub-windows as across symbols, and a channel that turns
 # within the symbol falls back to the sub-windows' energy sum by the metric's own model. A row's estimate leaves
-# out its whole symbol. Windows in sub-window rows, +- (data, header): c16w125 64 ms, c8w50 160 / 80 ms, about
-# their on-air neighbours' in time (c32r62 128 / 64 ms, c8r50 160 / 80). scripts/wide_fsk_study.py cohw, genie
-# lock, 80 trials near the square law's 10% points, decoded data at W 4 / 8 / 16 / 32 (square law): c16w125 awgn
-# 1.00 1.00 0.96 0.70 (0.00), hilat-m 0.93 0.90 0.78 0.75 (0.62), mpp / nvis-d / hilat-d flat; c8w50 flat at
+# out its whole symbol. Windows in sub-window rows, +- (data, header): c8w50 160 / 80 ms, about
+# its neighbour's in time (c8r50 160 / 80). scripts/wide_fsk_study.py cohw, genie
+# lock, 80 trials near the square law's 10% points, decoded data at W 4 / 8 / 16 / 32 (square law): c8w50 flat at
 # 0.99-1.00, its control best at 8-16 (awgn 0.62 0.75 0.81 0.65, square law 0.00).
-WIDE_COH_W = {"c16w125": (8, 8), "c8w50": (8, 4)}
+WIDE_COH_W = {"c8w50": (8, 4)}
 COH_CTL_OFF: set = set()  # grids whose control codeword stays on the square law
 
 
@@ -1718,7 +1739,7 @@ COH_LOCK = ({"c16r25": (34.0, 38.0, HDR_MARGIN[0], HDR_MARGIN[1]), "c8r50": (36.
              "c32r62": (36.0, 42.0, HDR_MARGIN[0], HDR_MARGIN[1]),
              # the wide grids: 3000 noise hops' maxima (22.7, 28.6) and (22.8, 28.9) (wide_fsk_study.py cohcal);
              # no traffic false-lock runs yet
-             "c16w125": (30.0, 34.0, HDR_MARGIN[0], HDR_MARGIN[1]), "c8w50": (30.0, 34.0, HDR_MARGIN[0], HDR_MARGIN[1])}
+             "c8w50": (30.0, 34.0, HDR_MARGIN[0], HDR_MARGIN[1])}
             if os.environ.get("DATA2G_CPM_COH_LOCK", "1") == "1" else {})
 # The coherent reading runs only where the noncoherent score reaches this (one
 # copy, both): run at every detect placement it doubled listening CPU on the
@@ -1809,6 +1830,18 @@ def bins(g: Grid, x: np.ndarray, start: int, n_sym: int, cfo: float) -> np.ndarr
     return np.fft.fft(z.reshape(n_sym, T), axis=1)[:, :g.m]
 
 
+def _tone_delta(t: np.ndarray, c: np.ndarray, a: np.ndarray) -> tuple:
+    """coh_metric's timing ramp: rows' winning tones t, their energies c and bins a -> (delta, the consecutive
+    pairs p ~ exp(i (nu - 2 pi d delta)), d the tone step), delta on a 401-point grid over +-0.5."""
+    d = np.diff(t)
+    p = a[1:] * np.conj(a[:-1]) * c[1:] * c[:-1]
+    grid = np.linspace(-0.5, 0.5, 401)
+    dv, inv = np.unique(d, return_inverse=True)  # the pairs summed per tone step first: the phase depends on d alone
+    q = np.zeros(len(dv), complex)
+    np.add.at(q, inv, p)
+    return grid[np.argmax(np.abs(np.exp(2j * np.pi * np.outer(grid, dv)) @ q))], p
+
+
 def coh_metric(Z: np.ndarray, P: np.ndarray, W: int, n0: float, L: int = 1) -> np.ndarray:
     """(n, m) complex bins of consecutive rows and P (n, m) the probability
     of each tone sent (one-hot where known) -> (n, m) tone log-likelihoods,
@@ -1838,12 +1871,7 @@ def coh_metric(Z: np.ndarray, P: np.ndarray, W: int, n0: float, L: int = 1) -> n
     c = P[r, t]
     a = Z0[r, t]
     d = np.diff(t)
-    p = a[1:] * np.conj(a[:-1]) * c[1:] * c[:-1]  # ~ exp(i (nu - 2 pi d delta))
-    grid = np.linspace(-0.5, 0.5, 401)
-    dv, inv = np.unique(d, return_inverse=True)  # the pairs summed per tone step first: the phase depends on d alone
-    q = np.zeros(len(dv), complex)
-    np.add.at(q, inv, p)
-    delta = grid[np.argmax(np.abs(np.exp(2j * np.pi * np.outer(grid, dv)) @ q))]
+    delta, p = _tone_delta(t, c, a)
     p_rot = p * np.exp(2j * np.pi * delta * d)
     nu = np.angle(np.sum(p_rot))
     tone_rot = np.exp(2j * np.pi * delta * np.arange(m))[None]

@@ -59,6 +59,14 @@ CPM_MAX_S = 24.0
 T_RECOVER_S = TIMEOUT_S + 2 * 5.0  # a timeout, a robust poll and its reply
 LOST_LINK_COST_S = 300.0
 REPLY_HOLD_MARGIN_S = 0.5  # the reply's start past my burst's end (0.4-0.6 s measured) and decode lag
+# A nod (docs/arq.md §3b) brings no measurements, so once the reply I ask for
+# is one the peer nods in, nothing measured comes back to revisit it (issue
+# #460: a CPM data burst measured before a 24 s burst of mine chose
+# fsk32r62 nods for the rest of the session; an OFDM ack measured there kept
+# ack-4f, 1.5 s a turn less). After NOD_PROBE_AFTER nods since the last
+# measured burst, the reply I ask for is the cheapest non-CPM one; a nod
+# heard after that (the probe brought no measurement) doubles the count.
+NOD_PROBE_AFTER = 3
 # The data ladder: after LADDER_AFTER bursts in a row lost in the data mode I
 # recommended, data may only go in modes LADDER_STEP_DB more robust than it on
 # every channel (MODE_THRESHOLDS); each further loss steps down from the mode
@@ -85,7 +93,16 @@ REPLY_HOLD_MARGIN_S = 0.5  # the reply's start past my burst's end (0.4-0.6 s me
 # 2400; MPG -8..-4 +20-35% and MPP -6 +29% at 500 Hz; MPD unchanged; MPP -10
 # at 500 Hz -9% on both seed sets (2 of 25 bps). Off cost MPP -10 36% and MPD
 # -10/-8 20% at 500 Hz; snr:-6/-8 no better than off.
-CPM_FLOOR_DEFAULT = ("snr", -4.0, 1.0)
+# Off by default since 2026-12-14: the OFDM floor caught up, and a CPM burst
+# counts as FLOOR_CPM_SPREAD_HZ, so the floor latched CPM on flat channels
+# (the speed sweep's BW500 AWGN -5: fsk8r50-r1/2 403 B/min, 893 off). Off
+# against snr:-4:1, installed r2s_lcb05, Python shifter, 12 x 600 s, PEP 5
+# (runs/r3/floor*.sh): at 500 Hz, seeds 19000+ / 20000+, AWGN -11 +48/+54%,
+# -9 +147/+129%, MPG -8..-4 +2..+12%; behind at MPD -8 -3.7/-5.3% and MPP
+# -10 -0.8/-4.6%; at 2400 every cell within 1.5%. Speed sweep's BW500 MPP -5
+# 362 -> 327 B/min. snr:-6:1 kept AWGN -9 but not -11; CPM bursts at their
+# measured spread (floor on) +5.4% mean, MPP -8 -7.3%.
+CPM_FLOOR_DEFAULT = None
 CPM_FLOOR_HIST = 3
 # What a CPM burst counts as in the floor's spread condition (floor_spreads).
 # CPM's spread_est read 3.0 on every channel until 2026-11-18 (cpm.spread),
@@ -189,6 +206,18 @@ SPREAD_CARRY = os.environ.get("DATA2G_SPREAD_CARRY", "1") == "1"
 # e.g. QPSK overrated at the CPM floor's edge on fast fading).
 COND_OFFSETS = [(float(a), float(b), m, float(o)) for a, b, m, o in
                 (e.split(":") for e in os.environ.get("DATA2G_COND_OFFSETS", "").split(";") if e)]
+# OFDM data (LDPC) modes' P(usable) logit shifted by FAST_OFDM_LOGIT while the
+# peer's median spread_est is at least FAST_OFDM_SPREAD_HZ (#368): past it no
+# OFDM codeword decodes (the #427 sessions, true 25+ Hz: 0 of 765), but the
+# fast region's model rated w48-qpsk-r1/3 0.19 there, from too few rows at
+# such readings, and lost hilat-d +20 -23%; with the rule -2..-6%
+# (runs/r427/paired_route6_*). Keyed on the median, not the burst's own
+# reading, which has a low tail at 20-30 Hz (baked into the model's targets on
+# the burst's own reading it lost -14..-19%: #432). DATA2G_FAST_OFDM_LOGIT
+# (studies): another logit, 0 for none.
+FAST_OFDM_SPREAD_HZ = 20.0
+FAST_OFDM_LOGIT = float(os.environ.get("DATA2G_FAST_OFDM_LOGIT", "-4.0"))
+FAST_OFDM_MODES = frozenset(n for n, s in MODES.items() if not is_cpm(s) and s.code == "ldpc")
 UNMEASURED_SPREAD_HZ = DEFAULT_SPREAD_HZ  # what the equalizer reports unmeasured (config, per profile)
 BIAS_MAX = 6.0 if BIAS_FIX else 3.0
 # The noise rule (recommend(): candidates whose band is noisier in the
@@ -204,7 +233,7 @@ HARQ_CREDIT = os.environ.get("DATA2G_HARQ_CREDIT", "1") != "0"
 
 
 def _env_cpm_floor():
-    """DATA2G_CPM_FLOOR: unset, CPM_FLOOR_DEFAULT; "snr:X[:S]" or
+    """DATA2G_CPM_FLOOR: unset, CPM_FLOOR_DEFAULT (off); "snr:X[:S]" or
     "energy:X[:S]" (S default 0); '' turns the floor off (None)."""
     v = os.environ.get("DATA2G_CPM_FLOOR")
     if v is None:
@@ -334,6 +363,8 @@ class GearShifter(L.Policy):
     measured: dict | None = None  # the peer's last burst, as measured
     measured_band: str = "w"
     measured_at: float = 0.0
+    nod_run: int = 0  # nods heard since the last measured burst
+    probe_next: int = NOD_PROBE_AFTER  # nod_run at which my reply asks for a measured (non-CPM) one
     heard: str | None = None  # the submode of the peer's last burst
     data_lost: int = 0  # bursts lost in a row in the data mode I recommended (LADDER_AFTER)
     ceiling: tuple | None = None  # the data ladder: per channel, the highest threshold data may have
@@ -532,6 +563,7 @@ class GearShifter(L.Policy):
             self.prev = (self.measured, self.measured_band, self.measured_at)
         self.measured, self.measured_band, self.measured_at = measured, MODES[submode].band, now
         self.heard = submode
+        self.nod_run, self.probe_next = 0, NOD_PROBE_AFTER
         self.spreads = (self.spreads + [float(measured.get("spread_est", 0.0))])[-P.GATE_HIST:]
         # FM's regime input (predictor.fm_outcome): the median over the peer's
         # last bursts, as one steady burst on a fading path (or the reverse)
@@ -627,6 +659,15 @@ class GearShifter(L.Policy):
         # qpsk-r1/3 over the eligibility floor, where it decoded 6%
         self.bias[submode] = float(np.clip(self.bias.get(submode, 0.0) + BIAS_STEP * (decoded / sent - p), -BIAS_MAX, BIAS_MAX))
 
+    def observe_nod(self, now: float):
+        """A nod of the peer's heard (docs/arq.md §3b): no measurements, so the
+        gap input keeps running from the last measured burst, as in the
+        training rows (scripts/session_data.py); the run of nods since it
+        grows (NOD_PROBE_AFTER)."""
+        if self.nod_run >= self.probe_next:
+            self.probe_next *= 2  # I asked for a measured reply, and a nod came: the probe failed
+        self.nod_run += 1
+
     def observe_energy(self, snr_db: float, now: float):
         """A peer burst's in-band SNR from its power alone (heard or not)."""
         if snr_db is None:
@@ -709,6 +750,7 @@ class GearShifter(L.Policy):
         if COND_OFFSETS and self.spreads:
             med = float(np.median(self.spreads))
             cond = {mo: o for a, b, mo, o in COND_OFFSETS if med >= a and self.measured["snr_est"] < b} or None
+        fast_ofdm = bool(self.spreads) and float(np.median(self.spreads)) >= FAST_OFDM_SPREAD_HZ
         if P.outcome_model() is None:
             raise RuntimeError(f"no outcome model: {P.DATA / 'outcome_predictor.npz'} (scripts/train_outcome.py)")
         omemo = {}
@@ -738,7 +780,8 @@ class GearShifter(L.Policy):
 
         def q_burst(s, n_cw):
             """P(a burst of s, n_cw long, is usable: synced, header, control)."""
-            return logit_shift(predicted(s, n_cw)[0], self.bias_burst.get(s.name, 0.0))
+            off = FAST_OFDM_LOGIT if fast_ofdm and s.name in FAST_OFDM_MODES else 0.0
+            return logit_shift(predicted(s, n_cw)[0], self.bias_burst.get(s.name, 0.0) + off)
 
         def q_cw(s, n_cw, boost_db=0.0):
             """P(one of its data codewords decodes | the burst is usable)."""
@@ -750,12 +793,17 @@ class GearShifter(L.Policy):
         # 0.6 s replies after long data bursts made timeouts the shifter's
         # biggest loss on fading).
         reply, reply_c, reply_p = None, float("inf"), 0.0
+        probe, probe_c, probe_p = None, float("inf"), 0.0  # the cheapest reply the peer can't nod in
         for s in cands:
             t = burst_seconds(s, 1, front=self.front)
             ok = q_burst(s, 1)  # sync, then its control codeword (reciprocal channel)
             c = t + (1 - ok) * (TIMEOUT_S + t) / max(ok, 1e-3)  # geometric retries
             if c < reply_c:
                 reply, reply_c, reply_p = s.name, c, ok
+            if not is_cpm(s) and c < probe_c:
+                probe, probe_c, probe_p = s.name, c, ok
+        if probe is not None and is_cpm(MODES[reply]) and self.nod_run >= self.probe_next:
+            reply, reply_c, reply_p = probe, probe_c, probe_p  # a measured reply (NOD_PROBE_AFTER)
         # data: expected delivered payload per second of expected turn time,
         # losses priced as timeouts. Switching away from the mode the peer's
         # outstanding codewords use abandons them (link.py: a resend keeps its

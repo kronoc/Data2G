@@ -28,11 +28,19 @@ using arq::Bytes;
 using arq::ByteView;
 
 inline constexpr int VERSION = 3;
+inline constexpr int UNREAD = -1;  // read_burst_control's first data slot for a control in a format this station doesn't read
 inline constexpr int DUP = 0x08;  // the control header's dup bit: each control codeword sent twice, RV 0 then RV 1
 inline constexpr int T_GROUP = 1, T_GROUP_FROM = 2, T_REPORTS = 3;  // control TLVs
+// critical control TLV, broadcast's own (an ARQ control doesn't know it): the burst's last frames, in the
+// control's spare room (docs/broadcast.md section 3, Inline frames)
+inline constexpr int T_FRAMES = 128;
+inline constexpr std::size_t TLV_MAX = 255;  // a TLV's value: one length byte
 inline constexpr std::uint8_t CMD_TAG = 0xF0;  // trailing byte CMD_TAG | cmd (0xF1..0xFF) after cobs(frame) for KISS cmd 1..15
 inline constexpr std::string_view PORT0_GROUP = "KISS 0";
 inline constexpr int N_PORTS = 16;  // KISS port numbers 0-15
+// RxFrame::cmd FROM: a burst's sender (docs/broadcast.md §5, RXFROM), ahead of its frames: the call from its
+// control as ASCII, empty if the control was lost. Not a KISS command (those are 0-15). Only with KissLink::senders
+inline constexpr int FROM = 16;
 inline constexpr double REPORT_MAX_S = 180.0;  // a report older than this is not followed
 inline constexpr double HEARD_MAX_S = 600.0;   // stations reported on: heard this recently
 inline constexpr double SLOT_S = 1.0;          // the shortest p-persistence slot
@@ -55,11 +63,20 @@ std::string group_name(const std::string& group);  // as it reads back from the 
 int group_key(const std::string& group);           // nonzero 16-bit FNV-1a of the packed name
 Bytes pack_pair(const std::string& group, const std::string& call);  // T_GROUP_FROM, 15 bytes
 std::pair<std::string, std::string> unpack_pair(ByteView b);
+// A control with a critical TLV this station doesn't know: not malformed, not for it to read.
+struct UnknownCritical : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
 std::map<int, Bytes> parse_tlvs(ByteView b, bool partial = false);  // up to a zero type (padding); partial: the whole ones before a truncated one
+// A control's codeword 0 in any format, a later version's included -> (group, the sender's call), by what every
+// version keeps (docs/broadcast.md section 3); nullopt if it isn't laid out so. Nothing else is read.
+std::optional<std::pair<std::string, std::optional<std::string>>> addressee(ByteView c0);
 struct ControlRead {
     std::string group;
     std::optional<std::string> call;   // T_GROUP_FROM's sender
     std::optional<Bytes> reports;      // T_REPORTS
+    int version = VERSION;             // the control's version (read_burst_control: above VERSION only when UNREAD)
+    Bytes inline_frames = {};          // T_FRAMES's value, empty if none
 };
 ControlRead read_control(const std::map<int, Bytes>& tlvs);
 
@@ -78,6 +95,12 @@ struct RxFrame {
     int cmd = 0;  // KISS command nibble (0..15)
     bool operator==(const RxFrame&) const = default;
 };
+// One burst's frames for KISS clients and the submode it was received in (engine.take_kiss_bursts).
+struct RxBurst {
+    std::string mode;
+    std::vector<RxFrame> frames;
+    bool operator==(const RxBurst&) const = default;
+};
 // cobs() undone, with optional trailing command byte (0xF1..0xFF for cmd 1..15); nullopt if malformed.
 std::optional<Frame> uncobs_cmd(ByteView b);
 // A broadcast data codeword's identity: its slot, and the slot its burst's data starts at.
@@ -93,6 +116,10 @@ std::vector<Bytes> pack_frames(const std::vector<Bytes>& frames, std::size_t pb,
 // in a good codeword always ends a frame, so parsing picks up again after a
 // failed codeword; lost counts each run of frames one touched as one.
 std::pair<std::vector<Frame>, int> unpack_frames(const std::vector<Bytes>& payloads, const std::vector<bool>& ok);
+// T_FRAMES's value: each frame as in the data, a zero between two. No zero ends the last (the TLV's length does),
+// and none goes before one: the control is read whole.
+Bytes pack_inline(const std::vector<Bytes>& frames, const std::vector<int>& cmds);
+std::pair<std::vector<Frame>, int> unpack_inline(ByteView value);  // undone -> ((frame, cmd)s, malformed ones)
 
 struct Peer {
     arq::GearShifter shifter;
@@ -136,6 +163,7 @@ public:
     std::map<int, Port> ports;                       // port number -> Port; 0 always
     std::vector<std::string> events;                 // statuses for the host, oldest first
     std::vector<std::pair<int, std::int64_t>> acks;  // (port, ack) of frames that went out
+    bool senders = false;  // on_burst's {port, call, FROM} items (docs/broadcast.md §5, RXFROM)
 
     // KISS P, SLOTTIME, and SETHARDWARE "MODE [AUTO] [DUP] mode" (set_mode on
     // `port`; bad ones logged); the rest ignored.
@@ -158,7 +186,8 @@ public:
     // BCAST * MISSED; snr: its in-band energy reading (snr_est's scale), if one was made
     void missed(const std::string& submode, int n_cw, std::optional<double> snr = std::nullopt);
     // The first queued frame's port and mode, with every queued frame of that
-    // port that goes in it, as many as fit. nullptr: nothing queued.
+    // port that goes in it, as many as fit; the last in the control's spare
+    // room (T_FRAMES) when that saves a data codeword (OFDM). nullptr: nothing queued.
     arq::TxBurstPtr next_burst();
     // Every queued frame, in bursts to go back to back on one PTT (no listening
     // between them); their acks are due when the last has gone.
@@ -175,6 +204,9 @@ public:
 
     // A burst's broadcast control, checked under the key of the group it
     // names -> (control, the first data slot); nullopt: not a broadcast burst.
+    // The first data slot is UNREAD for a control in a format this station
+    // doesn't read (a later version, an unknown critical TLV): the burst is
+    // that group's, and nothing more.
     // Codeword 0 is read alone, then with its RV 1 copy (DUP) when alone it
     // didn't decode (OFDM: no candidate converged; CPM: two control slots).
     static std::optional<std::tuple<ControlRead, int>> read_burst_control(arq::PlainRx& rx, int n_cw);
@@ -192,7 +224,7 @@ private:
     void check_fits(int n, const Port& p, const std::string& mode, bool shift) const;
     void drop_where(int port, const std::function<bool(const Queued&)>& which);
     std::pair<std::string, int> route(const Port& port, ByteView frame, int cmd = 0) const;
-    std::vector<Bytes> control(const arq::Mode& m, int n, const Port& port, int sender);
+    Bytes control(const arq::Mode& m, int n, const Port& port, int sender);  // its content, unpadded
     void learn(const Bytes& rep, const std::vector<Frame>& frames, const arq::Heard& r, arq::ModemRx& rx,
                const std::vector<bool>& ok, double now);
     Peer* peer(int h);

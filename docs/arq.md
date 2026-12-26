@@ -277,8 +277,9 @@ everywhere (Python too) for A/B runs.
   keeps the peer's last values, so a control nods only if they equal my previous
   burst's (all three are absolute: a nod leaving an old size hint in force shrank every
   data burst at awgn -18 to one codeword). `T_DUPCTL` is carried as an absolute bit.
-- **Where.** Only as the session's direct reply, in the peer's expected slot (§3a
-  `ReplySlot.nod_window`: ±0.6 s about the last 8 gaps' median); the listener searches
+- **Where.** Only as the session's direct reply (a held one too, §6a), in the peer's
+  expected slot (§3a `ReplySlot.nod_window`: ±0.6 s about the last 8 gaps' median,
+  0.25 s more on the late side after a burst that said `drained`); the listener searches
   there after each of its bursts. On air (2026-11-12, KC2G -> K2CR) one station's TX lag
   (its burst's end to its rig back on receive) varied 0.2-1.3 s, its peer's reply gaps
   1.35-2.22 s: 11 of 21 nods fell outside the median ±0.15 s and 6 or more were missed,
@@ -296,6 +297,10 @@ everywhere (Python too) for A/B runs.
   nod. The callee can't use a skip: the master's polls take new seqs unanswered. After a
   lost nod my next 2^(n-1) bursts go in full (n nods lost in a row, at most
   `NOD_HOLD_MAX` 8); a heard one resets n. Stats `nod_heard`, `nod_lost`.
+- **What the listener learns.** A nod carries no receiver measurements: the engine has nothing
+  to give `policy.observe`, and the session calls `policy.observe_nod` instead. The gear
+  shifter's gap input keeps running from the last measured burst, as in its training rows.
+  Measured replies come back by the probe (§8, `NOD_PROBE_AFTER`).
 - **Why not polls.** A poll restates a burst its peer may not have heard, and then the
   peer cannot expand it (nor looks for it): at mpg -12, 35 of 66 poll nods went where
   the callee had missed that burst (each a further timeout), 30 were heard, 1 scored
@@ -486,7 +491,8 @@ Where the rest comes from:
   `T_ABANDON` under 2 bytes, K or C past the burst's codeword count, a truncated TLV.
   Session frames likewise: shorter than their subtype's length, callsign codes past
   the alphabet, a CONNECT_ACK cap code above 2. CQ and ID frames (§7a) too: a `T_CQ`
-  under 9 B, a `T_ID` under 10 B, callsign codes past the alphabet. No new recovery: repeats, the
+  under 9 B or with a cap code above 2, a `T_ID` under 10 B, callsign codes past the
+  alphabet. No new recovery: repeats, the
   watchdog and bounded failure (§10) handle it. Before 2026-10 these raised out of
   the receiver (16% of fuzzed link runs with corrupted control).
 - **Repeats:** a timed-out sender's first retry is the identical burst, with the same
@@ -672,28 +678,66 @@ without). So the last codeword of a write rides in the control's padding when it
     backoff that doubles with each send (0-1, 0-2, 0-4 s, ...: CSMA-like). At most 2
     sends per idle period, 6 with chat on. After that the caller's keepalive
     collects the data. Any burst from the caller cancels a wake.
-  - Reply hold: when a burst brings the callee's host data, carries `drained` (the
-    caller's buffer is empty), and the callee has nothing to send, the callee holds its
-    reply 250 ms (REPLY_HOLD_S). An interactive host's answer
+  - Reply hold: when a burst brings the callee's host data and its delivery reaches
+    where the caller said its queued data ended (the new data end of its last burst
+    with `drained`, `Station.peer_drained`), and the callee has nothing to send, the
+    callee holds its reply 250 ms (REPLY_HOLD_S). The burst that completes it may be a
+    resend, which says no `drained`; a `drained` burst that lost codewords is not
+    held for. An interactive host's answer
     (a BBS prompt) then rides the reply instead of waiting for a wake. A host write
     ends the hold (or starts the 100 ms coalesce, CHAT OFF). The reply stays a fresh
     build: the callee's receive state changes only on the caller's next burst. Bulk
     bursts don't carry `drained`, so they are answered at once. linksim winlink
     (40 paired seeds): sessions 11% shorter on awgn 10 and mpp 10, 4% on mpg 5; 0.5 s
     gained nothing over 0.25 s.
-  - The caller answers a burst that arrives while its idle poll waits at once, data
-    or not. It stays the only station that retries on a timeout, except for DISC.
+  - The caller holds its reply the same way: otherwise its host's answer waits for
+    the callee's control-only reply and another turn (in B2F, every proposal). Neither
+    station holds in a recovery (`reply lost`, an abandon, `recovering`). chat_probe
+    winlink, shift+cpm, 16 paired seeds (0-15), 900 s, PEP 5, against cc9c841: the
+    caller's answers to the callee's messages came 1.8 s sooner (median) on awgn 10,
+    -4 and mpp 0, 2.0 s on awgn -10, 2.6 s on mpp -3 and mpd -3. Every message, per-seed
+    mean +- SE: awgn 10 +0.03 +-0.18 s (6 seeds better, 10 worse), awgn -4 -0.73 +-0.15
+    (16/0), awgn -10 +2.83 +-0.94 (4/11), mpp 0 +0.05 +-0.62 (9/7), mpp -3 -0.33 +-1.27
+    (7/9), mpd -3 -2.30 +-0.65 (13/3; sessions done 15.7 +-4.1 s sooner, 11/1). Waiting
+    for the drained end (above) was worth 0.2-1.4 s a message on awgn 10 and the fading
+    cells. What still costs: data that rides a held reply goes without the control-only
+    exchange that came first, and the shifter then settles on other modes (awgn -10:
+    the callee acks a long transfer in 2.6 s CPM nods instead of 1.1 s n10-ack-4f;
+    awgn 10: the data goes in a rate that loses codewords).
+  - While a reply is held (`Session._hold`) the air is not free (`idle()`: no
+    broadcast burst goes ahead of it), a host write brings it forward but never later
+    than the hold's end, and another burst heard leaves the hold standing. With no
+    write it goes as a direct reply would: a nod where it can.
+  - After a burst that carried data toward its own drained end (`Station.sent_drained`,
+    while connected), its sender looks 250 ms further for the reply (`ReplySlot.late`: the expected slot,
+    §3a, and the nod search, §3b), and learns a start nearer the median plus 250 ms
+    than the median less those 250 ms.
+  - Otherwise the caller answers a burst that arrives while its idle poll waits at
+    once, data or not. It stays the only station that retries on a timeout, except for DISC.
   - The caller also answers at once a burst carrying `reply lost` or an abandon. The
     callee holds data either way, and an escalated answer can be control only: idling
     would leave it to a wake about 5 s later.
   - DISCONNECT breaks idle the same way: the caller sends DISC in place of its
     waiting poll, the callee as a wake. A station with unacked data sends it first.
+    The callee's DISC wake waits the 1 s guard alone, not the whole wake wait, when
+    the caller said its data ended (`Station.peer_drained`) and nothing is in
+    recovery: the caller has nothing to answer and idles to its keepalive. LinBPQ
+    sends ABORT 3 s after DISCONNECT, which the ~5 s wake missed (#439). Only a lost
+    reply has the caller retry meanwhile, and a collision then costs a DISC try.
+    A DISCONNECT while the caller's poll is out (its reply timer running) turns
+    that timer's expiry into the first DISC try, not another poll (#439).
     Either side retries its DISC on a timeout (DISC_TRIES).
   - DISCONNECT while dialing ends the dial. A CONNECT on air has its reply window
     run; a callee that answers gets the DISC next, else the session ends with no
     more tries. A CONNECT not yet on air is dropped. DISCONNECTED is `CLIENT
     unconfirmed`. BPQ32 sends ABORT 30 s after an unanswered DISCONNECT, and five
     tries take about a minute (#215).
+  - ABORT closes at once and sends nothing, but the engine keeps the aborted
+    session's link for LINK_LOST_S (`Engine._aborted`). While no other session is
+    under way, a DISC from its peer under its key still gets a DISC_ACK, with the
+    station's ID after it (`Session.answer_disc`). The peer, which never heard of
+    the abort, then closes in one exchange instead of trying out its DISCs (#439:
+    LinBPQ's ABORT 3 s after DISCONNECT, the caller's DISCs heard and unanswered).
   - v1 (until 2026-10) let only the caller start turns, polling 2 s after the last
     exchange and doubling to 16 s (2-4 s with chat on): up to 16 s of callee latency,
     and constant keying.
@@ -796,6 +840,19 @@ Station identification, readable by anyone listening (data2g/arq/engine.py).
   - Nothing new goes out in that guard (KISS, CQ, a new session), so the peer's
     trailing ID is heard and not keyed over. A KISS frame queued during a session was
     lost that way.
+  - **It goes before anything new:** while a station owes this ID, it sends nothing else
+    (KISS, CQ, or a new session's CONNECT, CONNECT_ACK or CONNECT_NAK), so the ID ends
+    the old session's transmissions and never lands in the new session (#438).
+    - An answer due brings the ID forward, guard or not: the caller has stopped sending.
+      The ID then delays the answer as one ahead of a turn does. (A DISC_ACK is the old
+      session's: its ID follows it.)
+    - A CONNECT of its own waits for the ID at its usual time; on a channel that stays
+      busy, at most `ID_WAIT_S` (20 s) past the guard, then the first gap.
+  - **The DISC_ACK's sender holds its own next call**, CQ and KISS (not an answer) for the
+    peer's ID, which the peer would be deaf under: until `PEER_ID_HOLD_S` (5 s: the
+    guard, and `REPLY_START_S` to hear its header) past its own ID, or once it hears the
+    peer's ID frame, `PEER_ID_TAIL_S` (2.5 s) past that, when a CW ID following it would
+    be heard, and as long past the CW ID.
 
 ## 7b. CW ID (session version 5)
 
@@ -970,6 +1027,22 @@ As built (data2g/arq/policy.py):
     (1.5, 7/2); `mpd -6/0/+8` +1.2..+1.5%; steady `awgn -8..+8` and floor `mpp/mpd -10`
     +0.0% (no cell negative).
 
+- **Nod probe (`NOD_PROBE_AFTER`, issue #460).** A CPM reply recommendation the peer nods
+  in brings back no measurement to revisit it. Measured in a CPM band, the shifter recommends
+  the fsk32r62 reply where the same reading in an OFDM band gives ack-4f. One CPM data burst
+  measured before a long burst of mine could set nods (2.9 s a turn against 1.4 s) for the
+  rest of the session, with the gap input growing to 105-374 s. After `NOD_PROBE_AFTER` (3)
+  nods since the last measured burst, a CPM reply recommendation becomes the cheapest
+  non-CPM one. A nod after that (the probe brought no measurement) doubles the count before
+  the next probe, and a measured burst resets it.
+  - Measured: `scripts/chat_probe.py` winlink, `shift+cpm`, PEP 5, 16 paired seeds × 900 s,
+    six cells (awgn +10/−4/−10, mpp 0/−3, mpd −3), mean per-message latency change ± SE over
+    seeds.
+  - On master: awgn −10 −0.18 ± 0.18 s (1 seed better, 0 worse); the other cells are
+    bit-identical.
+  - On #458's held reply, which enters the state more often: awgn −10 −2.35 ± 0.71 s
+    (12/0), from +2.83 ± 0.94 s against master to +0.47 ± 0.57 s (8/7).
+
 ## 8a. T_REPLY only on change (2026-11)
 
 `T_REPLY` (3 B) rides in nearly every control though it changes in about a quarter of
@@ -1059,7 +1132,8 @@ ack-1f x2 (0.76 s) where the core alone is x1 (1.05 s, 0.43 s).
       tell which KISS frames a REF line belongs to. A KISS client that needs
       the pairing asks for the same line on the KISS port instead
       (SETHARDWARE `REFS ON`, docs/broadcast.md §5): it arrives there as a
-      REF frame ahead of that burst's frames.
+      REF frame ahead of that burst's frames. (`RXMODE ON`, there too, adds
+      the mode those frames were received in.)
     - **HAND SEND ref tag d channel hex16**: send a Hand (63 payload bits as
       16 hex digits, the top one ignored) in `channel` (40 channels, 6.25 Hz
       8-FSK, 60 Hz apart around 1500 Hz, numbered from the centre out: 0 at
@@ -1101,10 +1175,46 @@ ack-1f x2 (0.76 s) where the core alone is x1 (1.05 s, 0.43 s).
       `HAND END`; an armed listen whose burst never went out gives up after
       30 s with `HAND END EXPIRED`. Send the command before queuing the frame that
       anchors the window: the KISS port may send it at once.
+    - **WIDE**, a last word on HAND SEND, LISTEN, OVERHEAR and CALL (HF only,
+      issue #505): the round uses WIDE Hands, 12.5 Hz tones in the same 10.56 s,
+      for fading too fast for the others (docs/hand-burst.md, "WIDE Hands").
+      They have their own 20 channels, 120 Hz apart from the centre out (0 at
+      1440 Hz, 1 at 1560, 2 at 1320, ...): 0-3 at 500 Hz, 0-9 at 1200, all 20
+      at 2300/2750. Every station of a round uses the same kind: a Hand of the
+      other kind isn't decoded. The replies and lines are as without it. WRONG
+      on FM, and from a host from before it.
     - **On FM a channel is a time slot**, 1.5 s apart, not a frequency:
       stations that key together on FM are captured, not added. The commands
       are the same; HAND SEND keys in its channel's slot and the windows run
       to the last listed channel's end (docs/hand-burst.md, "FM").
+    - **HAND CALL d tag n client FAST|NORMAL|DUP [WIDE]** (HF only, issue #504):
+      send a Hand call (data2g/handcall.py), a burst of 3.24, 4.84 or 6.44 s
+      whose only job is to open a round, and open the window it asks for:
+      channels 0 to n - 1, d seconds after the call's own end. It carries my
+      callsign (MYCALL), `tag`, d (1 to 15.5 s, sent to the nearest 0.5), n
+      (1 to 40, or 1 to 20 WIDE, within the BW width) and `client` (0-65535, the client's
+      own, not read by the host). The form is the sender's choice, reach
+      against airtime (docs/hand-burst.md, "Hand calls"); the burst says
+      which it is. It goes when a broadcast burst could, ahead of queued
+      KISS frames: OK, then `HAND CALLED` when it keys, then the window's
+      lines as HAND LISTEN's, `HAND END EXPIRED` if it found no gap in 30 s
+      included. One window at a time: WRONG while a listen or a call is
+      armed or open (and a HAND LISTEN is WRONG while a call is), for bad
+      numbers, and on FM. A host from before calls answers WRONG too: the
+      sign to send a frame of the client's own under HAND LISTEN.
+    - **A Hand call heard** is a REF like any burst (its end is the call's
+      end on air in every form), then
+      `CALL id call tag d n client`, and ` WIDE` at the end if it asks for WIDE
+      Hands: answer with HAND SEND id tag d, WIDE if it says so. `call`
+      is the sender's callsign if it is standard (one or two letters or
+      digits, a digit, one to three letters), else `#` and six hex digits:
+      the top 22 bits of SHA-256 over it. A call that failed
+      its CRC is a `REF ... LOST` alone. From a CALL until its window is over
+      (d + 11.16 s after its end, 26.7 s at most) this host starts no CQ,
+      broadcast, ID or KISS burst of its own, HAND CANCEL or not; session
+      bursts and its own HAND SEND still go. KISS bursts that waited
+      take their turn by persistence after it. A host from before calls holds BUSY by
+      energy and prints nothing.
     - **HAND OVERHEAR ref d channel [channel...]** (issue #210): a
       bystander's window, for a station that sat out a roll call or couldn't
       copy it. It opens d seconds after heard burst `ref` ends (LOST refs
@@ -1132,6 +1242,26 @@ ack-1f x2 (0.76 s) where the core alone is x1 (1.05 s, 0.43 s).
     as the monitor shows it) of the last burst decoded from the session's peer.
     Only bursts that decode under the session's key count. WRONG before the
     first one, and again once a new session starts. No OK follows.
+  - **SN, unasked** (VARA clients, issue #484): VARA sends `SN snr` by itself,
+    and VarAC builds its signal reports, its ping reply and its CQ list on it.
+    A client that gets no REF lines (neither DATA2G ON nor a HAND command) gets
+    `SN snr` for every burst decoded, session or not: the figure its REF line
+    would carry, ahead of the line the burst brings (CQFRAME, CONNECTED). A
+    burst that is LOST has none. PENDING comes at the header, before the burst
+    is measured, so no SN precedes it as VARA's does. A received KISS frame
+    goes out on another connection: its order against the SN is not fixed
+    (REFS ON pairs them, for clients that know it).
+  - **BITRATE** (VARA clients): `BITRATE (level) bps TX` at each keydown in a
+    data mode, and `BITRATE (level) bps RX` for each burst decoded in one, just
+    before its SN (VARA sends a CQ's or broadcast's at the start of the burst,
+    and a session frame's after its SN), in VARA's layout (the rate right-aligned in three columns). bps
+    is the payload of a burst of the most codewords over its airtime, MODES'
+    figures; level is the mode's rank by that among all data modes, from 1
+    (`host.bitrates`). ACK-only modes send none, so a client's speed display
+    holds the data rate.
+  - **TUNE ?** answers `TUNE dB`: the output volume (TXPOWER's), to the nearest
+    dB, where VARA gives its drive level. **TUNE OFF** is OK. There is no tune
+    tone: `TUNE -X`, which starts VARA's, is WRONG.
   - **RETRIES** answers `RETRIES n`: the CONNECT retries after the first try
     (default 5, session.CONNECT_TRIES - 1). `RETRIES n` sets them, digits
     only, 0-20: OK, else WRONG. They apply to this command client's later
@@ -1145,7 +1275,7 @@ ack-1f x2 (0.76 s) where the core alone is x1 (1.05 s, 0.43 s).
     - BUFFER is the plain VARA count (no next-burst credit).
     - CLEANTXBUFFER reports host byte offsets (below).
     - TXPOWER gets the output volume, dB with one decimal (`TXPOWER -1.2`).
-      `TXPOWER dB` sets it, -60 to 0 (0 puts the mode's highest burst peak at full scale, phy.full_scale):
+      `TXPOWER dB` sets it, -60 to 0 (0 holds a burst's peaks at full scale, phy.full_scale's limiter):
       OK, or WRONG out of range or not a number. Applies from the next audio
       block; the station's own setting (--output-volume, the GUI) is the start.
     - TIMEOUT gets the link idle timeout, seconds with one decimal
@@ -1201,8 +1331,11 @@ ack-1f x2 (0.76 s) where the core alone is x1 (1.05 s, 0.43 s).
         records acked whole. From it: on air unacked, the peer may have it.
 - **Replies and events:** OK, WRONG, CONNECTED from to bw, DISCONNECTED [reason],
   BUFFER n (host bytes the peer has not acked, as VARA counts them; less the
-  next-burst credit for VARA clients), PTT ON/OFF, BUSY ON/OFF, PENDING /
-  CANCELPENDING, and a Data2G-specific `MODE name`.
+  next-burst credit for VARA clients; when a session ends with bytes unacked,
+  the plain count goes once before its DISCONNECTED and stands, unrepeated,
+  until the next write or CONNECTED), PTT ON/OFF, BUSY ON/OFF, PENDING /
+  CANCELPENDING, and a Data2G-specific `MODE name`; to VARA clients also
+  `SN snr` and `BITRATE (level) bps TX|RX`, unasked (above).
 - **PENDING:** while listening, a CONNECT header (`docs/pending-header.md`,
   pseudo-submode carrying an FNV-1a callee-callsign hash: 6 bits on `w`, 5 bits
   on `n10`, 3 bits on `c16r25` and `c8w50`) whose hash matches any registered

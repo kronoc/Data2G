@@ -8,12 +8,9 @@ from data2g import codes, cpm
 from data2g.config import FS
 from data2g.modem import crc6
 
-# every compiled-in grid: the on-air ones, then the wide toolbox ones (DATA2G_CPM_ONAIR may put some on air)
-GRIDS = list(cpm.GRIDS.values()) + [g for n, g in cpm.WIDE_GRIDS.items() if n not in cpm.GRIDS]
-DATA_SPECS = {**cpm.SPECS, **cpm.WIDE_SPECS}  # every data spec, on air or not
-# tables::CPM_SPECS, CPM_CTL (master's grids), then CPM_WIDE_SPECS, CPM_WIDE_CTL
-ALL_SPECS = ([s for s in cpm.SPECS.values() if s.name not in cpm.WIDE_SPECS] + [cpm.CTL[g] for g in cpm.GRIDS if g not in cpm.WIDE_GRIDS]
-             + list(cpm.WIDE_SPECS.values()) + list(cpm.WIDE_CTL.values()))
+GRIDS = list(cpm.GRIDS.values())
+DATA_SPECS = cpm.SPECS
+ALL_SPECS = list(cpm.SPECS.values()) + [cpm.CTL[g] for g in cpm.GRIDS]  # tables::CPM_SPECS, then CPM_CTL
 RTOL = 1e-12  # anything through exp, FFT or a reduction
 
 
@@ -37,10 +34,8 @@ def test_header_tables_are_the_rng_draws(native, reference):
 
 def test_grid_and_spec_tables(native):
     rows = native.cpm.grids()
-    assert [r["name"] for r in rows] == list(cpm.GRIDS)  # on air: DATA2G_CPM_ONAIR's too
+    assert [r["name"] for r in rows] == list(cpm.GRIDS)
     assert native.cpm.on_air_specs() == list(cpm.SPECS)
-    rows = [r for r in rows if r["name"] not in cpm.WIDE_GRIDS] + native.cpm.grids(wide=True)
-    assert [r["name"] for r in rows] == [g.name for g in GRIDS if g.name not in cpm.WIDE_GRIDS] + list(cpm.WIDE_GRIDS)
     for r in rows:
         g = cpm.GRIDS[r["name"]]
         assert (r["L"], r["guard"]) == (g.L, g.guard)
@@ -51,7 +46,7 @@ def test_grid_and_spec_tables(native):
         assert r["hdr_len"] == cpm.hdr_len(g)
         np.testing.assert_array_equal(r["preamble"], cpm.preamble_pattern(g))
         np.testing.assert_array_equal(r["mid_block"], cpm.mid_block(g))
-    assert native.cpm.specs() + native.cpm.specs(wide=True) == [dict(name=s.name, grid=s.grid, code=s.code, index=s.index, k=s.k,
+    assert native.cpm.specs() == [dict(name=s.name, grid=s.grid, code=s.code, index=s.index, k=s.k,
                                        coded_bits=s.coded_bits, n_sym=s.n_sym) for s in ALL_SPECS]
 
 
@@ -100,8 +95,9 @@ def test_modulate(native, reference):
             stream = np.concatenate([ref(reference, "to_tones")(g, c) for c in coded])
             np.testing.assert_array_equal(np.concatenate([native.cpm.to_tones(g.name, c) for c in coded]), stream)
             sym = rng.integers(0, g.m, 50)
-            np.testing.assert_allclose(native.cpm.tones(g.name, sym), ref(reference, "tones")(g, sym), rtol=0,
-                                       atol=1e-12)
+            for kw in ({}, dict(glide=0.2, offset_hz=12.5), dict(offset_hz=-7.0)):
+                np.testing.assert_allclose(native.cpm.tones(g.name, sym, **kw), ref(reference, "tones")(g, sym, **kw),
+                                           rtol=0, atol=1e-11)
             from data2g import front
 
             if front.ENABLED and spec.name not in front.FLOOR_MODES:
@@ -118,8 +114,8 @@ def test_modulate(native, reference):
 # (spec, n_data, dup, cfo Hz, noise sigma)
 CASES = [("fsk16r25-r1/2", 1, False, 0.0, 0.3), ("fsk8r50-r1/3", 2, True, 17.0, 0.5),
          ("fsk32r62-r1/2", 1, True, -40.0, 0.4), ("fsk8r50-r1/2", 0, False, 3.0, 1.0)]
-# the wide toolbox grids (cpm.WIDE_GRIDS: sub-window sums, sub-window coherent rows)
-WIDE_CASES = [("fsk8w50-r1/2", 1, False, 7.0, 0.4), ("fsk16w125-r1/3", 2, True, -20.0, 0.3),
+# the wide-bin grid (c8w50: sub-window sums, sub-window coherent rows)
+WIDE_CASES = [("fsk8w50-r1/2", 1, False, 7.0, 0.4),
               ("fsk8w50-r1/3", 0, True, -3.0, 0.8)]
 
 
@@ -200,6 +196,41 @@ def test_spread_on_selective_fading_matches(native, reference, name):
             assert m["spread_est"] == pytest.approx(m_ref["spread_est"], rel=1e-9, abs=1e-12), (doppler, seed)
             seen.add(m_ref["spread_est"] if m_ref["spread_est"] in (cpm.UNMEASURED_SPREAD_HZ, cpm.SPREAD_MAX_HZ) else "fit")
     assert seen == {cpm.UNMEASURED_SPREAD_HZ, cpm.SPREAD_MAX_HZ, "fit"}
+
+
+@pytest.mark.parametrize("name", ["fsk32r62-r2/3", "fsk8r50-r1/3"])
+@pytest.mark.hf_only("CPM: FM has none")
+def test_fast_spread_from_the_bins_matches(native, reference, name):
+    """cpm.fast_spread (#427): measure with receive's Z reads alike in both, and reads past SPREAD_MAX_HZ."""
+    from test_cpm import _faded_burst
+
+    past = 0
+    for doppler in (5.0, 15.0, 30.0):
+        for seed in range(6):
+            g, r = _faded_burst(name, doppler, 7.0, 10, seed)
+            E, Z = r["E"], r["Z"]
+            m, m_ref = native.cpm.measure(g.name, E, len(E), Z), ref(reference, "measure")(g, E, len(E), Z)
+            assert m["spread_est"] == pytest.approx(m_ref["spread_est"], rel=1e-9, abs=1e-12), (doppler, seed)
+            past += m_ref["spread_est"] > cpm.SPREAD_MAX_HZ
+    assert past >= 8
+
+
+def test_measure_ignores_3d_z_on_wide_grid_and_handles_empty_z(native, reference):
+    """Wide grids pass 3-D sub-window Z (n, L, m) from receive(); native measure ignores it like Python does,
+    and empty/short Z returns SPREAD_FAST_MAX_HZ in both without failing."""
+    rng = np.random.default_rng(0)
+    gw = cpm.GRIDS["c8w50"]
+    Ew = rng.exponential(1.0, (40, gw.m))
+    Zw = rng.normal(size=(50, gw.L, gw.m)) + 1j * rng.normal(size=(50, gw.L, gw.m))
+    m, m_ref = native.cpm.measure(gw.name, Ew, len(Ew), Zw), ref(reference, "measure")(gw, Ew, len(Ew), Zw)
+    assert m["spread_est"] == pytest.approx(m_ref["spread_est"], rel=1e-9, abs=1e-12)
+
+    g = cpm.GRIDS["c8r50"]
+    E = np.full((64, g.m), 0.1)
+    E[np.arange(64), rng.integers(0, g.m, 64)] = 0.1 + rng.exponential(5.0, 64)
+    for Z in (np.empty((0, g.m), dtype=complex), np.ones((4, g.m), dtype=complex)):
+        m, m_ref = native.cpm.measure(g.name, E, len(E), Z), ref(reference, "measure")(g, E, len(E), Z)
+        assert m["spread_est"] == m_ref["spread_est"] == cpm.SPREAD_FAST_MAX_HZ
 
 
 @pytest.mark.parametrize("name,n_data", [(s.name, n) for s in DATA_SPECS.values() if s.name.endswith("r1/2")

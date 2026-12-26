@@ -52,6 +52,8 @@
 #include "arq/nod.hpp"
 #include "arq/session.hpp"
 #include "cwid/cwid.hpp"
+#include "hand/hand.hpp"
+#include "hand/handcall.hpp"
 #include "kisslink/kisslink.hpp"
 #include "receiver/noise_profile.hpp"
 #include "receiver/receiver.hpp"
@@ -78,6 +80,9 @@ inline constexpr double ID_INTERVAL_S = 600.0;
 // "ofdm" (the caps' first-try connect modes), "all"; a raised PENDING's burst read, or this past its end: resolved
 inline constexpr double PENDING_SLACK_S = 3.0;
 inline constexpr double ID_GUARD_S = REPLY_START_S;
+inline constexpr double PEER_ID_HOLD_S = ID_GUARD_S + REPLY_START_S;  // my calls wait this past my DISC_ACK and ID (engine.py)
+inline constexpr double PEER_ID_TAIL_S = ID_GUARD_S;  // ... once heard, this past the peer's ID frame (a CW ID may follow it) or CW ID
+inline constexpr double ID_WAIT_S = 20.0;  // my call waits for an ID I owe, on a busy channel this past hold_ (engine.py)
 // Hand refs and rounds (docs/arq.md §9): heard bursts kept addressable, and
 // how long an armed HAND LISTEN waits for the burst that anchors its window.
 inline constexpr std::size_t HAND_REFS_KEPT = 64;
@@ -209,6 +214,33 @@ struct BurstPreview {
     bool dropped = false;
 };
 
+// A Hand call heard (Engine::set_on_call), for a monitor.
+struct CallHeard {
+    std::optional<handcall::Call> call;  // nullopt: its header heard, the burst lost
+    double snr_db = 0.0;  // NAN: not measured
+};
+
+// A Hand window that ended (Engine::set_on_hands), for a monitor: read already, or its audio to read.
+struct HandRound {
+    int tag = -1;  // < 0: any (HAND OVERHEAR)
+    bool wide = false;
+    std::vector<hand::Decoded> hands{};
+    // the window after a call heard, which nobody here has read: Hands on channels 0 to `channels` - 1 start
+    // at audio[nominal]
+    std::vector<double> audio{};
+    int channels = 0;
+    std::int64_t nominal = 0;
+    hand::Round grid = hand::ROUND_FULL;
+};
+
+// The window after a call heard that ended at sample `end`.
+struct CallWindow {
+    handcall::Call call;
+    std::int64_t lo, hi;
+    CallWindow(handcall::Call c, std::int64_t end);
+    HandRound round(std::vector<double> audio, hand::Round grid = hand::ROUND_FULL) const;  // audio: samples [lo, hi)
+};
+
 // The engine's receive helpers, for a receiver of its own (monitor::Monitor).
 Heard heard_of(receiver::Rx&& rx);
 std::string spec_name(const receiver::Pending& p);
@@ -223,12 +255,16 @@ public:
         // still being built past ready() (streaming TX: TxBuffer::wait before reading on),
         // so a front end can play it on a clock of its own instead of block by block from this step's.
         std::shared_ptr<const TxBuffer> tx_burst;
+        std::size_t tx_from = 0, tx_to = static_cast<std::size_t>(-1);  // the part of tx_burst to play now (Tx::keyed)
         bool tx_abort = false;  // abort() was called since the last step: whatever is playing should stop
     };
     struct Tx {
         TxBurstPtr burst;
         std::shared_ptr<TxBuffer> audio;
         std::size_t pos = 0;
+        // the parts of it to key for, [first, last) in samples, each handed over (Out::tx_burst) in its turn; the
+        // channel stays ours between them. Empty: all of it at once
+        std::deque<std::pair<std::size_t, std::size_t>> keyed{};
     };
 
     explicit Engine(std::string call, EngineConfig cfg = {}, EngineHooks hooks = {});
@@ -266,12 +302,18 @@ public:
     void set_after_block(std::function<void(bool ptt)> f) { after_block_ = std::move(f); }
     // Every burst heard, on the session stage. Set it before the first step().
     void set_on_burst(std::function<void(const BurstHeard&)> f) { on_burst_ = std::move(f); }
-    // Every burst we transmit (ARQ, ID, KISS), on the session stage as it is keyed, in the order sent:
+    // Every burst we transmit (ARQ, ID, KISS, a Hand or a Hand call; not a CW ID), on the session stage as it is
+    // keyed, in the order sent:
     // a monitor's view of our own side. Set it before the first step().
     void set_on_send(std::function<void(const TxBurstPtr&)> f) { on_send_ = std::move(f); }
     // A nod heard and taken (docs/arq.md §3b), on the session stage: the control-only burst it stands for (the
     // control the session synthesized, under the peer's mask; `nod` set), for a monitor. Set it before the first step().
     void set_on_nod(std::function<void(const TxBurstPtr&)> f) { on_nod_ = std::move(f); }
+    // Every Hand call heard, on the session stage. Set it before the first step().
+    void set_on_call(std::function<void(const CallHeard&)> f) { on_call_ = std::move(f); }
+    // Every Hand window that ends: ours, read (from the round's decoder thread), and the one each heard call
+    // opened, to be read (on the session stage). Set it before the first step().
+    void set_on_hands(std::function<void(HandRound)> f) { on_hands_ = std::move(f); }
     // Every burst heard, once its session stage is done with it: its decoder, handed over (ModemRx::for_reader:
     // what was read stays read) for a monitor to read on its own thread; nullptr if lost. `b` is on_burst's
     // without the burst itself (heard, soft): the decoder holds those. Set it before the first step().
@@ -318,6 +360,13 @@ public:
     void send_cq(const std::string& call, int cap);  // throws std::runtime_error, std::invalid_argument (call)
     // FM: a ping to `to` (arq/ping), cap 1 NARROW or 2 WIDE; PINGACK / PINGVERDICT events. Throws as send_cq.
     void send_ping(const std::string& to, int cap = 1);
+    // The live sounding (arq/sounding.hpp, docs/sounding.md; HF, native only): `call`'s, on the bands of `set`, from
+    // the next block. On one PTT, or with `unkey` one for each burst and ID, at the same times: the PTT delay must
+    // fit in the 1.1 s between them (Station::start_sounding checks). The operator's, so never queued: throws std::runtime_error when it can't go now
+    // (a session, a transmission, BUSY), std::invalid_argument for another `set`. A no-op while one is on air.
+    void send_sounding(const std::string& call, std::string_view set, int rounds, bool unkey);
+    void cancel_sounding();  // off the air at once; nothing else is touched
+    bool sounding() const;
     // A control-only burst anyone can read (frame type SESSION, mask 0), in the cap's connect mode.
     TxBurstPtr open_frame(int cap, int ext, const Bytes& body) const;
     double id_interval_s = ID_INTERVAL_S;
@@ -354,18 +403,27 @@ public:
     void set_noise_rule(double w) { cfg_.noise_rule = w; }
     const std::deque<TxBurstPtr>& extra() const { return extra_; }
     // (port, frame, cmd)s heard for KISS clients since the last call
-    std::vector<kisslink::RxFrame> take_kiss_rx() { return std::exchange(kiss_rx_, {}); }
+    std::vector<kisslink::RxFrame> take_kiss_rx() {
+        kiss_rx_modes_.clear();
+        return std::exchange(kiss_rx_, {});
+    }
+    // take_kiss_rx's frames by the burst they came in, with the submode it was received in: only
+    // bursts with a frame for a KISS port. For the KISS port's RXMODE ON clients (docs/broadcast.md §5).
+    std::vector<kisslink::RxBurst> take_kiss_bursts();
     kisslink::KissLink* kiss() const { return cfg_.kiss; }
 
     // -- Hand bursts (the D2G net's show of hands: hand/hand.hpp, docs/arq.md §9), session stage.
     // hand_send: a Hand `d_s` after heard burst `ref` ends, shifted by its cfo. hand_listen: a window
     // d_s after the burst carrying the KISS frame acked with ACKMODE tag `ack` ends (ack_tag). Both
-    // throw std::invalid_argument on bad input (engine.py's ValueError).
-    void hand_send(int ref, int tag, double d_s, int channel, std::uint64_t payload);
-    void hand_listen(double d_s, int tag, int ack, const std::vector<int>& channels);
+    // throw std::invalid_argument on bad input (engine.py's ValueError). `wide`: hand::WIDE's channels (HF only).
+    void hand_send(int ref, int tag, double d_s, int channel, std::uint64_t payload, bool wide = false);
+    void hand_listen(double d_s, int tag, int ack, const std::vector<int>& channels, bool wide = false);
     // A bystander's window (issue #210): d_s after heard burst `ref` ends (decoded or LOST), any tag.
+    // hand_call: a Hand call (hand/handcall.hpp; `form` one of its, `cap` its TX filter's code) and the window it
+    // opens on channels 0 to `channels` - 1, after its own end. Throws too on FM. engine.py's hand_call.
     // Passive: holds none of my bursts; hand_send / hand_listen end it (HAND END). engine.py's hand_overhear.
-    void hand_overhear(int ref, double d_s, const std::vector<int>& channels);
+    void hand_overhear(int ref, double d_s, const std::vector<int>& channels, bool wide = false);
+    void hand_call(double d_s, int tag, int channels, int client, const std::string& form, int cap = 0, bool wide = false);
     // Stop a waiting Hand and an armed or open window (a gone client's must not hold the radio):
     // a window that existed ends with HAND END. Never throws (engine.py's hand_cancel).
     void hand_cancel();
@@ -383,6 +441,8 @@ public:
     void set_tx_kiss(bool k) { tx_kiss_ = k; }
     // REF and HAND lines since the last call (any thread: a round's lines come from its decoder thread).
     std::vector<std::string> take_hand_events();
+    // (submode, snr_est dB) of each burst decoded since the last call: the host's SN and BITRATE RX lines
+    std::vector<std::pair<std::string, double>> take_heard() { return std::exchange(heard_, {}); }
     const modem::Accept& accept() const { return accept_; }
     SoftStore& store() { return store_; }
     const EngineConfig& config() const { return cfg_; }
@@ -396,6 +456,7 @@ protected:
     virtual bool receiver_busy() { return receiver_.busy(); }
     virtual bool receiver_channel_busy() { return receiver_.channel_busy(); }
     virtual bool receiver_data2g_on_air() { return receiver_.data2g_on_air(); }
+    virtual std::vector<receiver::Receiver::Unknown> receiver_take_unknown() { return receiver_.take_unknown(); }
     virtual void receiver_reset() { receiver_.reset(); }
     virtual void receiver_expect(const std::vector<std::string_view>& grids, std::int64_t lo, std::int64_t hi, double cfo) {
         receiver_.expect(grids, lo, hi, cfo);
@@ -415,6 +476,7 @@ private:
         bool busy = false;
         bool on_air = false;  // receiver_.data2g_on_air() (a locked or headerless Data2G burst on air)
         bool cw = false;  // a CW ID heard (cwid::CwSense) with no burst locked
+        bool stated = false;  // stated_hold(): a head of a mode we don't know asked for the channel (#507)
         std::uint64_t gen = 0, seq = 0;
         std::int64_t gap = 0;  // samples dropped just before this block
         std::int64_t rx_end = 0;  // the receiver's stream index past this block's last sample fed
@@ -430,13 +492,16 @@ private:
     Done process(Block& b);  // the session stage
     Done process_safe(Block& b);  // process(); a throw drops the session and plays silence
     void hear(std::vector<receiver::Receiver::Item>& items, double t);
-    std::vector<TxBurstPtr> kiss_burst(std::int64_t k, bool busy);
+    std::vector<TxBurstPtr> kiss_burst(std::int64_t k, bool busy, bool stated);
+    bool clear(std::int64_t k, bool busy, bool stated);
     bool cq(ModemRx& rx, const receiver::BurstEvent* ev = nullptr);
+    bool aborted_disc(ModemRx& rx, double t);  // rx is the aborted session's peer's DISC: answered there
     TxBurstPtr ping_burst(const std::string& to, const std::optional<Bytes>& report) const;
     void on_ping(ByteView body, const receiver::BurstEvent* ev);
     void probe_check(double t);
     TxBurstPtr id_frame(const Session& s) const;
     void id_check(double t);
+    bool id_first(double t);
     std::pair<std::vector<TxBurstPtr>, TxBurstPtr> with_id(TxBurstPtr burst, double t);
     std::vector<TxBurstPtr> ids(const Session& s, bool ahead) const;  // its ID as cw_id has it
     TxBurstPtr cw_burst(const std::string& call) const;
@@ -470,6 +535,9 @@ private:
     std::int64_t n_ = 0;
     std::optional<Tx> tx_;
     std::shared_ptr<Session> session_;
+    // one ABORT dropped, which answers its peer's DISC until aborted_until_ (engine.py _aborted, #439)
+    std::shared_ptr<Session> aborted_;
+    double aborted_until_ = 0.0;
     SoftStore store_;
     bool chat_ = false;
     std::optional<double> idle_close_;  // set_idle_close
@@ -492,7 +560,9 @@ private:
     std::optional<Pend> pend_;  // PENDING raised
     void pending_resolve();
     std::vector<kisslink::RxFrame> kiss_rx_;
-    bool tx_kiss_ = false;  // the burst on air is a KISS one
+    // each burst's share of kiss_rx_: (the index of its first frame, its submode), for take_kiss_bursts
+    std::vector<std::pair<std::size_t, std::string>> kiss_rx_modes_;
+    bool tx_kiss_ = false;  // the burst on air is not the session's: KISS, a Hand, an ID after a session
     std::int64_t kiss_busy_ = 0;  // samples of unbroken BUSY a queued KISS burst has waited
     bool kiss_deferred_ = false;  // ... and it has waited on BUSY
     std::int64_t kiss_slot_ = 0;  // next p-persistence slot, samples
@@ -500,6 +570,8 @@ private:
     std::optional<double> id_due_;         // its next ID (nullopt: closed, its last ID pending or sent)
     std::shared_ptr<Session> id_pending_;  // its last ID, after it closed, from id_pending_t_
     double id_pending_t_ = 0.0;
+    TxBurstPtr closing_;  // my DISC_ACK with my last ID after it: at its end, peer_id_hold_
+    double peer_id_hold_ = 0.0;  // no call, CQ or KISS before this: the peer's last ID is due (PEER_ID_HOLD_S)
     double hold_ = 0.0;  // nothing new goes before this (the peer's last ID may follow its DISC_ACK)
     cwid::CwSense cw_;  // the receiver stage's
     bool cw_heard_ = false;  // the last block's (logged once per ID)
@@ -544,6 +616,8 @@ private:
     std::function<void(const BurstHeard&)> on_burst_;
     std::function<void(const TxBurstPtr&)> on_send_;
     std::function<void(const TxBurstPtr&)> on_nod_;
+    std::function<void(const CallHeard&)> on_call_;
+    std::function<void(HandRound)> on_hands_;
     std::function<void(const BurstHeard&, std::shared_ptr<ModemRx>)> on_read_;
     std::function<void(int, int)> on_decoded_;
     std::function<void(const BurstPreview&)> on_preview_;
@@ -567,6 +641,11 @@ private:
     std::atomic<std::uint64_t> want_gen_{0};  // the session stage asks for a receiver reset
     std::uint64_t gen_ = 0, seq_ = 0;          // the receiver stage's
     std::int64_t gap_ = 0;                     // the receiver stage's: samples dropped since the last block queued
+    // the receiver stage's: samples stepped, and in them when the latest stated hold ends. Not the receiver's
+    // own: that is reset after each burst of ours (engine.py _stated_hold)
+    std::int64_t stepped_ = 0, hold_to_ = 0;
+    bool stated_hold() const { return stepped_ < hold_to_; }
+    void hear_unknown();
     std::atomic<std::size_t> queued_{0};       // samples in in_
     std::atomic<std::uint64_t> dropped_{0};
     std::mutex mu_;
@@ -585,22 +664,28 @@ private:
     };
     std::map<int, HandRef> hand_refs_;  // the last HAND_REFS_KEPT heard bursts, by id
     int hand_ref_n_ = 0;
+    std::vector<std::pair<std::string, double>> heard_;  // take_heard
     struct HandTx {
         std::int64_t first;  // its first sample (the PTT delay's included)
         std::vector<double> audio;
         int channel;
+        TxBurstPtr burst;
     };
     std::optional<HandTx> hand_tx_;
     struct HandListen {
         std::int64_t d;
         int tag, ack;  // tag < 0: any (an overheard window)
         std::vector<int> channels;
+        const hand::Form* form;  // hand::NARROW or WIDE
         std::int64_t armed;
         bool open = false, passive = false;  // passive: HAND OVERHEAR's
         std::vector<double> buf{};
         std::int64_t first = 0, next = 0, lo = 0, hi = 0, anchor = 0;  // next: the sample after buf's last
+        TxBurstPtr call{};  // hand_call's burst, whose end opens the window
     };
     std::optional<HandListen> hand_listen_;
+    std::optional<CallWindow> call_window_;  // the last heard call's, for on_hands_
+    void call_window_check(std::int64_t end);  // samples up to `end` are in: hand it on if it is whole
     // the nod search after my burst (engine.py _watch_nods, docs/arq.md §3b): the peer's reply family, the
     // window [lo, hi] in samples from my burst's end (`anchor`, an n_ value), the slot's CFO, the audio since
     struct NodWatch {
@@ -616,6 +701,10 @@ private:
     void watch_nods(std::int64_t end);
     void nod_collect(std::span<const double> x, double t);
     double hand_hold_ = 0.0;  // no CQ/broadcast/CW starts before this (an open window)
+    double call_hold_ = 0.0;  // ... nor before this (a heard Hand call's window): hand_cancel leaves it
+    std::pair<double, double> call_span_{};  // a Hand call arriving: its start and end, s
+    int add_ref(double end, double cfo, double snr, bool lost);  // a Hand reference and its REF line; -> its id
+    void hear_call(const receiver::BurstEvent& ev, double t);
     std::mutex hand_mu_;
     std::vector<std::string> hand_out_;  // under hand_mu_
     std::thread hand_thread_;            // the last round's decoder; joined before the next and in stop()

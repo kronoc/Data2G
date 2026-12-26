@@ -9,10 +9,12 @@
 #include <condition_variable>
 #include <ctime>
 #include <functional>
+#include <future>
 #include <utility>
 #include <variant>
 
 #include "arq/engine.hpp"
+#include "arq/sounding.hpp"
 #include "modem/modem.hpp"
 #ifdef __linux__
 #include <pthread.h>
@@ -35,6 +37,7 @@
 
 #ifdef DATA2G_HAVE_AUDIO
 #include "audio/card.hpp"
+#include "audio/keeper.hpp"
 #endif
 #ifdef DATA2G_HAVE_RIG
 #include "rig/hamlib/hamlib.hpp"
@@ -51,14 +54,42 @@ namespace data2g::app {
 
 #ifdef DATA2G_HAVE_AUDIO
 struct Station::SoundCard {
-    std::unique_ptr<audio::card::Capture> cap;
-    std::unique_ptr<audio::card::Playback> play;
+    std::unique_ptr<audio::CaptureKeeper> cap;
+    std::unique_ptr<audio::PlaybackKeeper> play;
 };
 #else
 struct Station::SoundCard {};
 #endif
 
 namespace {
+
+#ifdef DATA2G_HAVE_AUDIO
+constexpr double LIST_TIMEOUT_S = 3.0;
+
+// How a Keeper opens the `kind` ("input", "output") device `want`: the one it asks for, and from then on that same
+// one. Owns what it uses: a Keeper's device threads can outlive the station.
+template <class Device, class Keeper>
+typename Keeper::Open opener(std::vector<audio::DeviceInfo> (*list)(), std::string want, std::string kind, int rate, audio::card::Report report) {
+    struct Chosen {
+        std::vector<audio::DeviceInfo> listing;
+        std::size_t i;
+    };
+    auto first = std::make_shared<std::optional<Chosen>>();
+    return [=](typename Keeper::Fifo& fifo) -> typename Keeper::Opened {
+        const auto devices = list();
+        std::optional<std::size_t> i;
+        if (*first) {
+            const auto& was = (*first)->listing[(*first)->i];
+            i = audio::find_again(devices, was, (*first)->listing);
+            if (!i) throw std::runtime_error("no device \"" + was.name + "\"");
+        } else if ((i = audio::select_device(devices, want, kind))) {
+            first->emplace(Chosen{devices, *i});
+        }
+        auto d = std::make_shared<Device>(i, rate, fifo, report);
+        return {d, d->device_name() + " (" + std::to_string(d->channels()) + " ch)"};
+    };
+}
+#endif
 
 QHostAddress resolve(const std::string& name) {
     QHostAddress a;
@@ -82,7 +113,7 @@ struct Station::MonitorThread {
     struct NodHeard {
         arq::TxBurstPtr standing;  // the control-only burst a nod heard stands for (Engine::set_on_nod)
     };
-    using Burst = std::variant<Heard, arq::TxBurstPtr, NodHeard>;
+    using Burst = std::variant<Heard, arq::TxBurstPtr, NodHeard, arq::CallHeard, arq::HandRound>;
     monitor::Monitor m;
     std::mutex mu;
     std::condition_variable cv;
@@ -121,6 +152,8 @@ struct Station::MonitorThread {
             monitor::Dump d;
             if (auto* t = std::get_if<arq::TxBurstPtr>(&b)) d = m.sent(**t, when);
             else if (auto* nh = std::get_if<NodHeard>(&b)) d = m.nod_heard(*nh->standing, when);
+            else if (auto* c = std::get_if<arq::CallHeard>(&b)) d = m.call_heard(*c, when);
+            else if (auto* r = std::get_if<arq::HandRound>(&b)) d = m.hands(*r, when);
             else {
                 auto& [h, rx] = std::get<Heard>(b);
                 d = m.burst(h, rx.get(), when);
@@ -137,7 +170,7 @@ struct Station::Outbox {
     std::vector<std::pair<std::string, std::uint64_t>> cmd;  // (line, client it is for; 0: all)
     arq::Bytes data;
     std::vector<std::string> refs;  // REF lines for KISS REFS ON clients, ahead of kiss
-    std::vector<kisslink::RxFrame> kiss;  // (port, frame, cmd) heard
+    std::vector<kisslink::RxBurst> kiss;  // (port, frame, cmd)s heard, by burst with its mode
     std::vector<std::pair<int, std::int64_t>> acks;  // (port, ACKMODE id) gone out
     unsigned dial = 0;     // data goes to ACCEPT's connection of this dial generation (0: the data port)
     unsigned hang_up = 0;  // then that connection closes: its session is over
@@ -169,7 +202,7 @@ void Station::flush(std::uint64_t asker) {
     host_->out_cmd.clear();
     o.data.swap(host_->out_data);
     o.refs.swap(host_->out_kiss_refs);
-    o.kiss = engine_->take_kiss_rx();
+    o.kiss = engine_->take_kiss_bursts();
     o.acks = link_->take_acks();
     o.dial = dial_live_;
     if (const auto st = engine_->session().state;
@@ -194,6 +227,11 @@ void Station::note_link() {
     l.mode = mode_;
     std::lock_guard lock(status_mu_);
     link_status_ = std::move(l);
+    sounding_.sending = engine_->sounding();
+    if (sounding_.sending) {
+        sounding_.elapsed_s = static_cast<double>(engine_->tx()->pos) / config::FS;
+        sounding_.total_s = static_cast<double>(engine_->tx()->audio->size()) / config::FS;
+    }
 }
 
 void Station::deliver(const Outbox& o) {
@@ -208,7 +246,14 @@ void Station::deliver(const Outbox& o) {
     if (o.hang_up && dialed_gen_ == o.hang_up) hang_up();
     if (kiss_) {
         for (const auto& line : o.refs) kiss_->send_ref(line);  // same socket, ahead of the frames
-        for (const auto& [port, f, cmd] : o.kiss) kiss_->broadcast(f, port, cmd);
+        for (const auto& [mode, frames] : o.kiss) {
+            kiss_->send_rxmode(mode);  // to its RXMODE ON clients, ahead of the burst's frames
+            for (const auto& [port, f, cmd] : frames)
+                if (cmd == kisslink::FROM)  // the burst's sender: to its RXFROM ON clients (docs/broadcast.md §5)
+                    kiss_->send_from(std::string(f.begin(), f.end()), port);
+                else
+                    kiss_->broadcast(f, port, cmd);
+        }
         for (const auto& [port, id] : o.acks) kiss_->send_ack(id, port);
     }
 }
@@ -308,6 +353,45 @@ void Station::abort_session() {
     });
 }
 
+void Station::start_sounding(const std::string& set, int rounds, bool unkey) {
+    const auto refuse = [this](const std::string& why) {
+        log_line(WARNING, "sounding not sent: " + why);
+        std::lock_guard lock(status_mu_);
+        sounding_.refused = why;
+    };
+    if (config::PROFILE != "hf") return refuse("HF only");
+    if (!running_) return refuse("the modem is stopped");
+    const std::string call = a_.mycall.value_or("");
+    if (call.empty() || call == "NOCALL") return refuse("no callsign is set");
+    if (a_.tx_const_env) return refuse("it includes OFDM modes, and this station is set to constant-envelope TX only");
+    // a block (0.1 s): what the engine's clock rounds a key-up down by
+    const double held = (a_.ptt_on_delay_ms + a_.ptt_off_delay_ms + a_.tx_lead_ms) / 1000.0 + 0.1;
+    if (unkey && arq::sounding::GAP_S + arq::sounding::PTT_S - held < MIN_UNKEYED_S)
+        return refuse("the PTT delays are too long to unkey between bursts");
+    engine_->post([this, refuse, call, set, rounds, unkey] {
+        try {
+            engine_->send_sounding(call, set, rounds, unkey);
+            std::lock_guard lock(status_mu_);
+            sounding_.refused.clear();
+        } catch (const std::exception& e) {
+            refuse(e.what());
+        }
+    });
+}
+
+void Station::cancel_sounding() {
+    if (running_) engine_->post([this] { engine_->cancel_sounding(); });
+}
+
+SoundingStatus Station::sounding() const {
+    std::lock_guard lock(status_mu_);
+    return sounding_;
+}
+
+double Station::sounding_seconds(const std::string& set, int rounds) const {
+    return static_cast<double>(arq::sounding::samples(a_.mycall.value_or("NOCALL"), set, rounds)) / config::FS;
+}
+
 bool Station::update(const Args& b) {
     if (!running_ || needs_restart(a_, b)) return false;
     const Args a = std::exchange(a_, b);
@@ -383,6 +467,33 @@ std::optional<RxConstellation> Station::take_constellation() {
 
 bool Station::busy() const { return engine_ && engine_->channel_busy(); }
 
+#ifdef DATA2G_HAVE_AUDIO
+AudioDevices audio_devices() {
+    auto p = std::make_shared<std::promise<AudioDevices>>();
+    auto f = p->get_future();
+    std::thread([p] {
+        try {
+            p->set_value({audio::card::input_devices(), audio::card::output_devices()});
+        } catch (...) {
+            p->set_exception(std::current_exception());
+        }
+    }).detach();
+    if (f.wait_for(std::chrono::duration<double>(LIST_TIMEOUT_S)) != std::future_status::ready)
+        throw std::runtime_error("timed out listing audio devices");
+    return f.get();
+}
+#endif
+
+std::string Station::audio_trouble() const {
+#ifdef DATA2G_HAVE_AUDIO
+    if (card_) {
+        const bool in = card_->cap && card_->cap->lost(), out = card_->play && card_->play->lost();
+        if (in || out) return std::string("audio ") + (in && out ? "input and output" : in ? "input" : "output") + " stopped, reopening";
+    }
+#endif
+    return "";
+}
+
 AudioCounters Station::counters() const {
     if (!cap_ || !play_) return {};
     return {cap_->overflows(), play_->underruns(), cap_->late_events(), cap_->dropped(), cap_->backlog_s(),
@@ -436,7 +547,7 @@ void Station::engine_loop() {
             }
             if (out.tx_abort) tx_->abort();
             // the burst's first sample is this block's first: the block, and what was captured since, behind real time
-            if (out.tx_burst) tx_->submit(std::move(out.tx_burst), cap_->backlog_s() + static_cast<double>(block) / config::FS);
+            if (out.tx_burst) tx_->submit(std::move(out.tx_burst), cap_->backlog_s() + static_cast<double>(block) / config::FS, out.tx_from, out.tx_to);
             watch_counters();
             if (a_.rx_stall_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(a_.rx_stall_ms));
         }
@@ -470,6 +581,7 @@ void Station::start() {
         stop_ = false;
         failed_ = false;
         link_ = std::make_unique<kisslink::KissLink>(kiss_cap(a_.kiss_bw), a_.broadcast_mode.value_or(""));
+        link_->senders = true;  // each burst's sender, for the KISS port's RXFROM ON clients (docs/broadcast.md §5)
         link_->busy_limit_s = a_.kiss_busy_limit;
         monitor_ = std::make_unique<MonitorThread>();
         arq::EngineConfig cfg;
@@ -548,6 +660,11 @@ void Station::start() {
         });
         // the monitor reads what the session read, on its own thread: monitoring off, the decoder is dropped
         engine_->set_on_read([this](const arq::BurstHeard& b, std::shared_ptr<arq::ModemRx> rx) {
+            if (rx)
+                if (auto plot = rx_constellation(*rx); plot && plot_visible(*plot)) {
+                    std::lock_guard lock(status_mu_);
+                    constellation_ = std::move(plot);
+                }
             if (monitor_on_) monitor_->push(std::pair(b, std::move(rx)));
         });
         engine_->set_on_send([this](const arq::TxBurstPtr& b) {
@@ -555,6 +672,12 @@ void Station::start() {
         });
         engine_->set_on_nod([this](const arq::TxBurstPtr& b) {
             if (monitor_on_) monitor_->push(MonitorThread::NodHeard{b});
+        });
+        engine_->set_on_call([this](const arq::CallHeard& c) {
+            if (monitor_on_) monitor_->push(c);
+        });
+        engine_->set_on_hands([this](arq::HandRound r) {
+            if (monitor_on_) monitor_->push(std::move(r));
         });
         engine_->set_on_decoded([this](int decoded, int failed) {
             reading_.decoded = decoded;
@@ -603,17 +726,19 @@ void Station::start() {
         if (a_.rig && !a_.tci) {
 #ifdef DATA2G_HAVE_RIG
             if (a_.rig_debug) rig::set_debug_sink([](const std::string& line) { log_line(INFO, "hamlib: " + line); });
-            const bool polling = a_.rig_poll_interval > 0;
+            const bool polling = a_.rig_poll_interval > 0 && a_.rig_model != rig::MODEL_NONE;  // no CAT: no dial
             rig_ = std::make_unique<rig::RigController>(nullptr, [polling](const std::string& text, bool error) {
                 // a healthy poll's readout ("Rig: 14.1000 MHz") is shown, not logged
                 if (error || !polling || text.find(" MHz") == std::string::npos) log_line(error ? ERROR : INFO, "rig: " + text);
             });
             const rig::HamlibConfig hc = hamlib_config(a_);
             rig::RigConfig rc;
-            rc.poll_interval_s = a_.rig_poll_interval;  // 0: key only, as tnc.Rigctld
-            rig_->start(rig_factory_ ? rig_factory_(hc) : rig::make_hamlib_backend(hc), rc);
+            rc.poll_interval_s = polling ? a_.rig_poll_interval : 0.0;  // 0: key only, as tnc.Rigctld
+            auto backend = rig_factory_ ? rig_factory_(hc) : rig::make_rig_backend(hc);
+            if (backend) rig_->start(std::move(backend), rc);
+            else rig_.reset();  // no CAT and no PTT: nothing to open
             rig::RigController* r = rig_.get();
-            if (hc.ptt_method != rig::PttMethod::Vox) {
+            if (r && hc.ptt_method != rig::PttMethod::Vox) {
                 ptt = [set = r->ptt_function()](bool on) {  // no polls while keyed
                     logf(DEBUG, "PTT %s", on ? "on" : "off");
                     set(on);
@@ -673,13 +798,15 @@ void Station::start() {
             if (rate_ <= 0 || rate_ % config::FS)
                 throw UsageError("--sample-rate must be a multiple of " + std::to_string(config::FS));
             play_ = std::make_unique<audio::PlaybackFifo>(rate_, lead_s);
-            const auto in = audio::select_device(audio::card::input_devices(), a_.input_device.value_or(""), "input");
-            const auto out = audio::select_device(audio::card::output_devices(), a_.output_device.value_or(""), "output");
+            const auto say = [](bool error, const std::string& s) { log_line(error ? ERROR : INFO, s); };
             card_ = std::make_unique<SoundCard>();
-            card_->cap = std::make_unique<audio::card::Capture>(in, rate_, *cap_, report);
-            card_->play = std::make_unique<audio::card::Playback>(out, rate_, *play_, report);
-            logf(INFO, "audio: in %s (%d ch), out %s (%d ch) at %d Hz", card_->cap->device_name().c_str(), card_->cap->channels(),
-                 card_->play->device_name().c_str(), card_->play->channels(), rate_);
+            card_->cap = std::make_unique<audio::CaptureKeeper>(
+                *cap_, "audio input",
+                opener<audio::card::Capture, audio::CaptureKeeper>(audio::card::input_devices, a_.input_device.value_or(""), "input", rate_, report), say);
+            card_->play = std::make_unique<audio::PlaybackKeeper>(
+                *play_, "audio output",
+                opener<audio::card::Playback, audio::PlaybackKeeper>(audio::card::output_devices, a_.output_device.value_or(""), "output", rate_, report), say);
+            logf(INFO, "audio: in %s, out %s at %d Hz", card_->cap->description().c_str(), card_->play->description().c_str(), rate_);
 #else
             throw UsageError("built without sound card audio: only --audio-io pipe:IN,OUT");
 #endif
@@ -730,17 +857,11 @@ void Station::stop() {
     if (kiss_) kiss_->close_clients();
     if (pipe_) pipe_->stop();
     tci_.reset();
-#ifdef DATA2G_HAVE_AUDIO
-    if (card_) {
-        if (card_->cap) card_->cap->stop();
-        if (card_->play) card_->play->stop();
-    }
-#endif
+    card_.reset();
     // released in reverse order of use; the ports close here, so a restart can listen again
     cmd_.reset();
     data_.reset();
     kiss_.reset();
-    card_.reset();
     pipe_.reset();
     rig_.reset();
     host_.reset();

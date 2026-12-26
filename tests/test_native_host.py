@@ -12,7 +12,7 @@ from data2g import host
 from data2g.arq import engine as E
 from data2g.arq import session as S
 from data2g.config import FS
-from test_engine import BLOCK, link
+from test_engine import BLOCK, link, peer_disc_transcript
 
 
 @pytest.fixture
@@ -97,6 +97,8 @@ def test_cpp_host_matches_python(classes, credit):
     for want in (f"VERSION {host.VERSION}", "CQFRAME W1AW 500", "CONNECTED W1AW K2XYZ-1 500", "DISCONNECTED", "BUSY ON",
                  "PTT ON", "IAMALIVE", "WRONG"):
         assert want in flat, want
+    assert any(line.startswith("SN ") for line in flat) and all(
+        any(line.startswith("BITRATE (") and line.endswith(way) for line in flat) for way in ("TX", "RX"))
     assert any(line.startswith("MODE ") for line in flat) and any(line.startswith("BUFFER ") for line in flat)
     for i, (x, y) in enumerate(zip(py, cpp)):
         assert x == y, (i, x, y)
@@ -153,8 +155,18 @@ def test_cpp_cleantxbuffer_matches_python(classes, data2g, snr):
     assert len(py) == len(cpp)
 
 
+@pytest.mark.parametrize("data2g", [False, True])
+def test_cpp_unacked_bytes_at_close_match_python(classes, data2g):
+    """#492: the held BUFFER after the peer's DISC, line for line."""
+    Engine, hosts = classes
+    assert peer_disc_transcript(Engine, hosts["python"], data2g) == peer_disc_transcript(Engine, hosts["cpp"], data2g)
+
+
 def test_constants(native):
     N = native.host
     assert N.VERSION == host.VERSION and N.ALIVE_S == host.ALIVE_S and N.BUFFER_REPEAT_S == host.BUFFER_REPEAT_S
     assert all(N.ignored(c) for c in host.IGNORED) and not N.ignored("VERSION")
     assert {c: N.bw_cap(c) for c in host.BW} == host.BW and N.bw_cap("BW9") is None
+    from data2g.config import SUBMODES
+    assert {m: N.bitrate(m) for m in host.bitrates()} == host.bitrates()
+    assert all(N.bitrate(m) is None for m in [*SUBMODES, "no-such-mode"] if m not in host.bitrates())

@@ -4,11 +4,13 @@ on the sample clock: connect, data both ways, disconnect."""
 import numpy as np
 import pytest
 
+from data2g import front
 from data2g.arq import frames as F
 from data2g.arq import phy as PHY
 from data2g.arq import session as S
 from data2g.arq.engine import Engine
 from data2g.arq.modes import BW_NAME
+from data2g.arq.policy import ROBUST_MODES
 from data2g.config import FM_TX_PEAK, FS, PROFILE, SNR_REF_BW_HZ
 
 NARROW_BCAST = "n10-qpsk-r1/3" if PROFILE == "fm" else "n4-qpsk-r1/3"  # a 500 Hz broadcast mode (FM has no n4)
@@ -128,6 +130,165 @@ def test_id_frames_during_and_after_a_session(tmp_path):
     assert pairs and all(abs(q["t"] - (p["t"] + p["seconds"])) < 1e-9 for p, q in pairs)
 
 
+def _tx_spans(path) -> list:
+    """A recorded station's bursts: (start, end, submode, is an ID frame)."""
+    import json
+
+    return [(e["t"], e["t"] + e["seconds"], e["submode"],
+             bool(e["slots"]) and bytes.fromhex(e["slots"][0]["payload"])[4:5] == bytes([F.T_ID]))
+            for e in map(json.loads, open(path / "events.jsonl")) if e["kind"] == "tx"]
+
+
+@pytest.mark.parametrize("who, wait_s, cw", [
+    ("a", 0.0, "off"),  # A's old ID went over the CONNECT_ACK
+    ("b", 0.0, "off"),  # ...in the new session, over B's first burst
+    ("b", 2.0, "off"),  # ...over B's CONNECT, heard too late
+    ("b", 3.0, "off"),  # B's CONNECT over A's ID
+    ("b", 0.0, "add"),  # B's CONNECT over the CW after A's ID frame
+    ("c", 0.0, "off"),  # a third station, which can't know that A owes an ID
+    pytest.param("c", 0.0, "only", marks=pytest.mark.hf_only(
+        "FM locks on a CW ID's dash now and then, and misses the CONNECT_ACK after it")),
+])
+def test_a_call_right_after_a_session_and_its_last_id(tmp_path, who, wait_s, cw):
+    """#438: A disconnects from B, then one of them (or C, which heard none of
+    it) calls `wait_s` after B's last burst (A: at once). A's last ID goes
+    before anything else of A's and nobody keys over anyone: the first
+    CONNECT is answered."""
+    e = {k: Engine(call, seed=40 + i, record_dir=tmp_path / k)
+         for i, (k, call) in enumerate({"a": "W1AW", "b": "K2XYZ", "c": "N3ABC"}.items())}
+    a, b = e["a"], e["b"]
+    b.listen()
+    a.connect("K2XYZ", 2)
+    assert link(a, b, 20, 60, lambda: a.session.state == S.CONNECTED and b.session.state == S.CONNECTED)
+    for x in e.values():
+        x.cw_id = cw  # (after the connect: no CW ID planned by it)
+    a.session.disconnect()
+    assert link(a, b, 20, 60, lambda: a.session.state == S.CLOSED and b.session.state == S.CLOSED, seed=1)
+    closed = a.now
+    if who == "a":
+        a.connect("K2XYZ", 2)
+    else:
+        a.listen()
+    assert link(a, b, 20, 20, lambda: b.tx_samples == 0, seed=2)  # its ID is out
+    if who == "a":
+        b.listen()
+    else:
+        link(a, b, 20, wait_s, lambda: False, seed=3)
+        rng = np.random.default_rng(6)
+        while who == "c" and e["c"].now < a.now:
+            e["c"].step(rng.normal(0, 0.1, BLOCK))
+        e[who].connect("W1AW", 2)
+    caller, other = e[who], b if who == "a" else a
+    peer = e["c"] if who == "c" else b
+    assert link(a, peer, 20, 60, lambda: caller.session.state == S.CONNECTED and other.session.state == S.CONNECTED, seed=4)
+    link(a, peer, 20, 8, lambda: False, seed=5)
+    spans = {k: [s for s in _tx_spans(tmp_path / k) if s[1] > closed] for k in e}
+    for x in spans["a"]:
+        for y in spans["b"] + spans["c"]:
+            assert min(x[1], y[1]) - max(x[0], y[0]) < 0.15, (x, y)  # (event t: a block late)
+    first = spans["a"][0]
+    assert first[2] == "cw" if cw == "only" else first[3]  # A's last ID, before anything else
+    assert sum(s[3] or s[2] == "cw" for s in spans["a"]) == (2 if cw == "add" else 1)
+    assert not [s for s in spans[who] if s[2] in ROBUST_MODES]  # no second try
+
+
+def _connected_pair(tmp_path, **kw):
+    """A and B in a session, C idle; `kw`: A's."""
+    a, b, c = (Engine(call, seed=40 + i, record_dir=tmp_path / call, **(kw if call == "W1AW" else {}))
+               for i, call in enumerate(("W1AW", "K2XYZ", "N3ABC")))
+    b.listen()
+    a.connect("K2XYZ", 2)
+    assert link(a, b, 20, 60, lambda: a.session.state == S.CONNECTED and b.session.state == S.CONNECTED)
+    return a, b, c
+
+
+def _catch_up(e: Engine, t: float):
+    rng = np.random.default_rng(6)
+    while e.now < t:
+        e.step(rng.normal(0, 0.1, BLOCK))
+
+
+@pytest.mark.parametrize("cw, heard", [("add", True), ("only", True), ("off", False)])
+def test_a_call_made_under_the_closing_burst_keeps_its_first_try(tmp_path, cw, heard):
+    """B's host sees DISCONNECTED, and calls, while B's DISC_ACK and ID are on
+    air. Their end armed the new session's reply timer, which ran out while the
+    CONNECT was held for A's ID: the first one sent was the second try, in FSK."""
+    a, b, c = _connected_pair(tmp_path)
+    a.cw_id = b.cw_id = cw
+    a.session.disconnect()
+    assert link(a, b, 20, 60, lambda: b.session.state == S.CLOSED, seed=1)
+    assert b.tx_samples
+    t0 = b.now
+    b.connect("W1AW" if heard else "N3ABC", 2)
+    if not heard:
+        _catch_up(c, b.now)
+        c.listen()
+    peer, listening = a if heard else c, []
+
+    def done():
+        if heard and not listening and a.session.state == S.CLOSED:
+            a.listen()
+            listening.append(True)
+        return b.session.state == S.CONNECTED and peer.session.state == S.CONNECTED
+    assert link(peer, b, 20, 60, done, seed=2)
+    sent = [s for s in _tx_spans(tmp_path / "K2XYZ") if s[0] > t0 + 1]
+    assert not [s for s in sent if s[2] in ROBUST_MODES]
+
+
+@pytest.mark.python_only("sets ID_GUARD_S, a constant in the C++")
+def test_an_answer_due_inside_the_guard_brings_the_id_forward(tmp_path, monkeypatch):
+    """A CONNECT heard within ID_GUARD_S of a session's end (lengthened here,
+    to outlast it by far): the ID goes at once, and the answer after it."""
+    from data2g.arq import engine as E
+
+    a, b, c = _connected_pair(tmp_path)
+    monkeypatch.setattr(E, "ID_GUARD_S", 8.0)
+    a.session.disconnect()
+    assert link(a, b, 20, 60, lambda: a.session.state == S.CLOSED, seed=1)
+    a.listen()
+    closed = a.now
+    _catch_up(c, a.now)
+    c.connect("W1AW", 2)
+    assert link(a, c, 20, 30, lambda: a.session.state == S.CONNECTED, seed=2)
+    heard = a.now
+    assert link(a, c, 20, 30, lambda: c.session.state == S.CONNECTED, seed=3)
+    first = next(s for s in _tx_spans(tmp_path / "W1AW") if s[0] > closed)
+    assert first[3] and first[0] < heard + 0.5
+    assert not [s for s in _tx_spans(tmp_path / "N3ABC") if s[2] in ROBUST_MODES]
+
+
+def test_a_refusal_goes_after_the_last_id(tmp_path):
+    """A CONNECT to a station that owes its ID and no longer listens."""
+    a, b, c = _connected_pair(tmp_path)
+    a.session.disconnect()
+    assert link(a, b, 20, 60, lambda: a.session.state == S.CLOSED, seed=1)
+    closed = a.now
+    _catch_up(c, a.now)
+    c.connect("W1AW", 2)
+    assert link(a, c, 20, 30, lambda: c.session.state == S.CLOSED, seed=2)
+    assert "DISCONNECTED NOT_LISTENING" in c.events()
+    sent = [s for s in _tx_spans(tmp_path / "W1AW") if s[0] > closed]
+    assert [s[3] for s in sent] == [True, False]
+
+
+def test_kiss_waits_for_the_id_of_a_session_that_times_out(tmp_path):
+    """A DISC never answered: the poll that gives up on the session doesn't
+    let a queued KISS frame out ahead of its last ID."""
+    from data2g.kisslink import KissLink
+
+    a, b, c = _connected_pair(tmp_path, kiss=KissLink(persist=255, slot_s=0.1))
+    link(a, b, 20, 12, lambda: False, seed=3)  # the first turns, so it ends on an unanswered DISC, well after A's last burst
+    a.session.disconnect()
+    a.kiss.enqueue(b"queued as the session ends")
+    _catch_up(c, a.now)
+    assert link(a, c, 20, 120, lambda: a.session.state == S.CLOSED, seed=1)
+    assert any("unconfirmed" in ev for ev in a.events())
+    closed = a.now
+    link(a, c, 20, 12, lambda: False, seed=2)
+    sent = [s for s in _tx_spans(tmp_path / "W1AW") if s[0] > closed - 0.15]
+    assert [s[3] for s in sent] == [True, False]
+
+
 def test_dd_budget_is_what_the_turnaround_leaves(monkeypatch, pure):
     """In a session DD stops at my reply's latest start: my own t_turn (the
     one I advertise; the peer's, 3.0 here, is for my reply timers) past the
@@ -188,8 +349,9 @@ def test_a_nod_behind_an_id_goes_as_its_control():
 
 def test_malformed_cq_and_id_frames_are_dropped():
     """A CRC-valid CQ or ID frame that can't be read (callsign codes past the
-    alphabet, a short body) is dropped, not raised out of the receiver; a
-    good ID frame is notified, a name with a space and all."""
+    alphabet, a short body, a CQ's cap code above 2, which the host has no
+    name for) is dropped, not raised out of the receiver; a good ID frame is
+    notified, a name with a space and all."""
     from data2g.arq import link as L
     from data2g.arq.policy import GearShifter
 
@@ -207,7 +369,7 @@ def test_malformed_cq_and_id_frames_are_dropped():
 
     bad_call = b"\xff" * 8  # code 63 everywhere: past the 39-character alphabet
     for ext, body in ((F.T_ID, bad_call + b"\x00\x01"), (F.T_ID, b"\x01"), (F.T_CQ, bad_call + b"\x02"),
-                      (F.T_CQ, b"\x01")):
+                      (F.T_CQ, b"\x01"), (F.T_CQ, F.pack_cq("K2XYZ", 3)), (F.T_CQ, F.pack_cq("K2XYZ", 255))):
         assert heard(ext, body) == [], (ext, body)
     assert heard(F.T_ID, F.pack_call("VARA KISS") + b"\x12\x34") == ["ID VARA KISS 4660"]
 
@@ -439,9 +601,31 @@ def test_cleantxbuffer_mid_burst(data2g, snr):
         assert not settled
 
 
+def test_an_aborted_session_still_answers_its_peers_disc():
+    """#439: the callee's host ABORTs (LinBPQ, 3 s after an unanswered
+    DISCONNECT) before its DISC went. The caller's DISC still gets a
+    DISC_ACK under the dropped session's key, so the caller closes in one
+    exchange (CLIENT, not CLIENT unconfirmed after all its tries), and the
+    callee listens on: a new call is answered as before."""
+    a, b = Engine("W1AW", seed=1), Engine("K2XYZ", seed=2)
+    b.listen()
+    a.connect("K2XYZ", 2)
+    assert link(a, b, 12, 60, lambda: a.session.state == S.CONNECTED and b.session.state == S.CONNECTED)
+    b.abort()
+    b.listen()
+    b.events()
+    a.session.disconnect()
+    assert link(a, b, 12, 60, lambda: a.session.state == S.CLOSED, seed=1)
+    assert a.session.close_reason == "CLIENT"
+    assert b.session.state == S.LISTEN and not b.events()
+    a.connect("K2XYZ", 2)
+    assert link(a, b, 12, 60, lambda: a.session.state == S.CONNECTED and b.session.state == S.CONNECTED, seed=2)
+
+
 def test_cleantxbuffer_then_abort():
     """DATA2G ON: a session aborted with the limbo unsettled reports it
-    first, its fate unknown (nothing acked yet)."""
+    first, its fate unknown (nothing acked yet), then BUFFER the bytes
+    never acked, the limbo's among them."""
     from data2g.host import Host
 
     a, b = Host(Engine("NOCALL", seed=4)), Host(Engine("NOCALL", seed=5))
@@ -462,9 +646,11 @@ def test_cleantxbuffer_then_abort():
     lf, lt = map(int, a.out_cmd[-1].split()[4:])
     assert lf < lt
     a.command("ABORT")
-    assert a.out_cmd[1:] == [f"CLEANTXBUFFER SETTLED {lf} {lf} {lt} UNKNOWN", "DISCONNECTED ABORT", "OK"]
+    left = int(a.out_cmd[2].split()[1])  # #492: what never got acked, not 0
+    assert a.out_cmd[1:] == [f"CLEANTXBUFFER SETTLED {lf} {lf} {lt} UNKNOWN", f"BUFFER {left}", "DISCONNECTED ABORT", "OK"]
+    assert left >= lt - lf
     a.after_step(False)
-    assert not any("SETTLED" in x for x in a.out_cmd[4:])
+    assert not any("SETTLED" in x or "BUFFER" in x for x in a.out_cmd[5:])
 
 
 @pytest.mark.parametrize("data2g", [False, True])
@@ -668,6 +854,44 @@ def test_a_session_in_cpm_modes():
     assert sent.count("fsk32r62-r1/2") >= 2, sent
 
 
+def test_kiss_bursts_carry_the_mode_they_were_received_in():
+    """take_kiss_bursts (issue #454): each burst's frames with the submode it
+    was received in, in order, for the KISS port's RXMODE clients. A burst's
+    frames stay together under one mode, on every port its group is open on;
+    a burst with no frame for a port here (another group's) isn't one; and
+    take_kiss_rx still hands out the same frames flat."""
+    import sys
+    from pathlib import Path
+
+    from data2g.kisslink import BROADCAST, KissLink
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_kiss import frame
+
+    a = Engine("W1AW", seed=21, kiss=KissLink())
+    b = Engine("K2XYZ", seed=22, kiss=KissLink())
+    chat = a.kiss.open("CHAT")
+    other = a.kiss.open("OTHER")  # not open on b
+    b1, b2 = b.kiss.open("CHAT"), b.kiss.open("CHAT")  # opened twice: both ports get its frames
+    assert b.take_kiss_bursts() == []
+    f1, f2, f3, f4 = (frame("APRS", "W1AW", 0x03, b"!%d" % i) for i in range(4))
+    a.kiss.enqueue(f1)  # port 0, its default mode
+    assert link(a, b, 12, 30, lambda: (0, f1, 0) in b.kiss_rx)
+    a.kiss.enqueue(f2, other)
+    a.kiss.set_mode(chat, NARROW_BCAST)
+    a.kiss.enqueue(f3, chat)  # two frames, one burst
+    a.kiss.enqueue(f4, chat)
+    assert link(a, b, 12, 60, lambda: (b2, f4, 0) in b.kiss_rx, seed=1)
+    flat = list(b.kiss_rx)
+    assert b.take_kiss_bursts() == [(BROADCAST[2], [(0, f1, 0)]),
+                                    (NARROW_BCAST, [(b1, f3, 0), (b1, f4, 0), (b2, f3, 0), (b2, f4, 0)])]
+    assert flat == [(0, f1, 0), (b1, f3, 0), (b1, f4, 0), (b2, f3, 0), (b2, f4, 0)]
+    assert b.take_kiss_bursts() == [] and b.take_kiss_rx() == []  # taken
+    a.kiss.enqueue(f1)
+    assert link(a, b, 12, 30, lambda: (0, f1, 0) in b.kiss_rx, seed=2)
+    assert b.take_kiss_rx() == [(0, f1, 0)] and b.take_kiss_bursts() == []  # either take empties both
+
+
 def test_kiss_and_vara_personalities_share_one_engine():
     """One engine serves both: a KISS frame crosses; an ARQ session still
     connects and delivers; a KISS frame queued during it waits for the
@@ -724,6 +948,9 @@ class _Busy:
 
     def reset(self):
         pass
+
+    def take_unknown(self):
+        return []
 
 
 def _first_tx(e: Engine, seconds: float) -> float | None:
@@ -1072,7 +1299,8 @@ def test_the_shifter_hears_each_peer_bursts_energy():
 def test_nods_on_audio(monkeypatch):
     """A CPM session's control-only replies go as nods (docs/arq.md §3b)
     once the expected slot is learned, and the caller's engine finds them
-    in that slot: the data still arrives whole."""
+    in that slot: the data still arrives whole. Each nod heard reaches the
+    policy (observe_nod: no measurements, issue #460)."""
     from data2g.arq import link as LK
     from data2g.arq import policy as G
 
@@ -1085,6 +1313,15 @@ def test_nods_on_audio(monkeypatch):
             m = "fsk16r25-r1/2"
             return m, G.slots_for(G.MODES[m], 12.0, station.tx.pending(), station.peer_wants_dup)
 
+        def recommend(self, station):  # the data goes in fsk16r25 whatever is recommended: one steady mode, so
+            data, size, reply = super().recommend(station)  # that the reply's step fits a nod under any model
+            self.rec0 = getattr(self, "rec0", data)
+            return self.rec0, size, reply
+
+        def observe_nod(self, now):
+            self.nods_seen = getattr(self, "nods_seen", 0) + 1
+            super().observe_nod(now)
+
     a, b = Engine("W1AW", policy=CpmOnly, seed=11), Engine("K2XYZ", policy=CpmOnly, seed=12)
     b.listen()
     a.connect("K2XYZ", 2)
@@ -1096,6 +1333,7 @@ def test_nods_on_audio(monkeypatch):
     assert bytes(got) == up
     sent, heard = b.session.station.stats["tx_nod"], a.session.station.stats["rx_nod"]
     assert sent >= 2 and heard >= sent - 1, (sent, heard)
+    assert getattr(a.session.policy, "nods_seen", 0) == heard
 
 
 @pytest.mark.hf_only("FM's ROBUST_FAST is its ROBUST_CONNECT")
@@ -1161,6 +1399,87 @@ def test_pending_on_a_connect_header_then_connected_or_cancelled():
     assert link(a, b, 20, 60, lambda: drain() or b.session.state == S.CONNECTED, seed=74)
     drain()
     assert seen == ["PENDING", "CONNECTED W1AW"], seen
+
+
+def _unknown_head(seconds: float, narrow: bool, version: int = 0, snr: float = -8.0, tail: float = 4.0):
+    """Noise with a head of a mode nobody knows 2 s in and nothing after it: its burst faded out, or a gap -> (audio,
+    when the hold it states ends)."""
+    from data2g import hfchannel
+
+    h = front.hold_header(9, seconds, version)
+    x = front.narrow_head_audio(h, 1.0) if narrow else front.tones_audio(front.FLOOR_GRID, front.floor_head_symbols(h), 1.0)
+    end = 2.0 + front.hold_s(h, narrow)
+    y = np.concatenate([np.zeros(2 * FS), x])
+    return hfchannel.awgn(np.pad(y, (0, int((end + tail) * FS) - len(y))), snr, seed=5, s_power=1.0), end
+
+
+@pytest.mark.skipif(not front.ENABLED, reason="FM has no fronts")
+@pytest.mark.parametrize("narrow", [False, True])
+def test_an_unknown_heads_hold_keeps_busy_to_its_stated_end(narrow):
+    """#507: BUSY from when the head is read until the time it states, with nothing on air to keep it, and no longer;
+    no header, burst or session event."""
+    y, end = _unknown_head(8.0, narrow)
+    e = Engine("W1AW", seed=1)
+    busy = []
+    for i in range(0, len(y) - BLOCK + 1, BLOCK):
+        e.step(y[i:i + BLOCK])
+        busy.append(e.channel_busy)
+    t = (np.arange(len(busy)) + 1) * BLOCK / FS
+    read = 2.0 + 2.24 + 0.5  # the head is in and read (sensing may light BUSY on the head itself before)
+    assert all(b for b, at in zip(busy, t) if read < at < end - 0.1)
+    assert not any(b for b, at in zip(busy, t) if at < 2.0 or at > end + 0.1)
+    assert e.events() == []
+
+
+@pytest.mark.skipif(not front.ENABLED, reason="FM has no fronts")
+def test_a_head_that_states_no_hold_holds_nothing():
+    """Version 3 says nothing to this version: energy BUSY only, and there is none once the head is over."""
+    from data2g import hfchannel
+
+    h = front.FloorHeader(9, 15, True, version=3)
+    x = front.tones_audio(front.FLOOR_GRID, front.floor_head_symbols(h), 1.0)
+    y = hfchannel.awgn(np.concatenate([np.zeros(2 * FS), x, np.zeros(8 * FS)]), -8.0, seed=5, s_power=1.0)
+    e = Engine("W1AW", seed=1)
+    for i in range(0, len(y) - BLOCK + 1, BLOCK):
+        e.step(y[i:i + BLOCK])
+        assert not e.channel_busy or i < 7 * FS  # (sensing has the head in its window till then)
+
+
+@pytest.mark.skipif(not front.ENABLED, reason="FM has no fronts")
+def test_kiss_waits_out_a_stated_hold_past_the_busy_limit():
+    """The limit is for a BUSY that may be stuck; a hold a head states ends by itself."""
+    from data2g.kisslink import KissLink
+
+    y, end = _unknown_head(12.0, True)
+    e = Engine("W1AW", seed=1, kiss=KissLink(busy_limit_s=3.0, persist=255, slot_s=0.1))
+    tx = None
+    for i in range(0, len(y) - BLOCK + 1, BLOCK):
+        if i == 6 * FS:
+            e.kiss.enqueue(b"frame")
+        if e.step(y[i:i + BLOCK])[1] and tx is None:
+            tx = i / FS
+    assert tx is not None and end - 0.1 <= tx <= end + 0.5
+
+
+@pytest.mark.skipif(not front.ENABLED, reason="FM has no fronts")
+def test_a_stated_hold_outlasts_our_own_burst_and_does_not_stop_a_call():
+    """A session's bursts go under a hold (#507: BUSY only), and the hold is still there after them, though the
+    receiver was reset; BUSY is off while we transmit."""
+    y, end = _unknown_head(30.0, True)
+    e = Engine("W1AW", seed=1)
+    seen = []
+    for i in range(0, len(y) - BLOCK + 1, BLOCK):
+        if i == 6 * FS:
+            assert e.channel_busy
+            e.connect("K2XYZ", 2, tries=1)
+        ptt = e.step(y[i:i + BLOCK])[1]
+        seen.append((i / FS, ptt, e.channel_busy))
+    on = [t for t, ptt, _ in seen if ptt]
+    assert on and on[0] < 8.0
+    last = max(t for t in on if t < end)
+    assert last < end - 2.0  # (the call is over before the hold is)
+    assert all(busy for t, ptt, busy in seen if last + 0.3 < t < end - 0.2)
+    assert not any(busy for t, ptt, busy in seen if t > end + 0.1)
 
 
 def test_kiss_waits_for_a_data2g_burst_joined_partway():
@@ -1251,3 +1570,50 @@ def test_heard_span_covers_a_cpm_burst(dup):
     h = {"head": 0, "stream_end": len(x), "n_cw": len(coded), "dup": dup}
     start, secs = _heard_span(h, len(x) / FS, MODES[spec.name])
     assert abs(start) < 1e-9 and abs(secs - len(x) / FS) <= 2 * cpm.RAMP_S + 1e-9
+
+
+def peer_disc_transcript(Engine, Host, data2g):
+    """The peer DISCONNECTs while a still has most of 20 kB queued (#492):
+    a's command lines, per step, until it has closed, then one more write."""
+    a, b = Host(Engine("NOCALL", seed=4)), Host(Engine("NOCALL", seed=5))
+    for line in ("MYCALL K2XYZ", "LISTEN ON"):
+        b.command(line)
+    for line in ("LISTEN ON", "DATA2G " + ("ON" if data2g else "OFF"), "CONNECT W1AW K2XYZ"):
+        a.command(line)  # listening: the engine replaces the closed session with an empty one
+    out = []
+
+    def pump():
+        a.after_step(bool(a.engine.tx))
+        b.after_step(bool(b.engine.tx))
+        out.append(list(a.out_cmd))
+        a.out_cmd.clear()
+    assert link(a.engine, b.engine, 12, 60, lambda: pump() or a.engine.session.state == S.CONNECTED, seed=1)
+    a.data_in(np.random.default_rng(2).bytes(20000))
+    b.command("DISCONNECT")
+    assert link(a.engine, b.engine, 12, 120, lambda: pump() or any(x.startswith("DISCONNECTED") for x in out[-1]),
+                seed=2)
+    from data2g.host import BUFFER_REPEAT_S
+
+    for _ in range(int(1.2 * BUFFER_REPEAT_S * FS / BLOCK)):  # no repeat, no BUFFER 0
+        a.engine.step(np.zeros(BLOCK))
+        pump()
+    a.data_in(b"F> BC\r")  # a write releases the hold: answered from the new session
+    pump()
+    return out
+
+
+@pytest.mark.parametrize("data2g", [False, True])
+def test_unacked_bytes_at_close_are_the_last_buffer(data2g):
+    """#492: the session closes with bytes the peer never acked. The last
+    BUFFER line counts them (VARA's plain figure, credit or not), not the
+    next, empty session's 0, and it stays until the client writes again."""
+    from data2g.host import Host
+
+    out = peer_disc_transcript(Engine, Host, data2g)
+    flat = [x for lines in out[:-1] for x in lines]
+    end = max(i for i, x in enumerate(flat) if x.startswith("DISCONNECTED"))
+    bufs = [int(x.split()[1]) for x in flat[:end] if x.startswith("BUFFER ")]
+    assert 0 < bufs[-1] <= 20000
+    assert not any(x.startswith("BUFFER ") for x in flat[end:])
+    # DATA2G ON drops a write before CONNECTED
+    assert [x for x in out[-1] if x.startswith("BUFFER ")] == ["BUFFER 0" if data2g else "BUFFER 6"]

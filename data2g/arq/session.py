@@ -60,6 +60,8 @@ LINK_LOST_S = 90.0  # 60 s of retries past the longest keepalive gap
 # header detection), plus a random backoff, 0-WAKE_JITTER_S doubling with
 # each unanswered send (CSMA-like). A lost wake is repeated identically, at
 # most WAKE_TRIES sends per idle period (CHAT_WAKE_TRIES in chat mode).
+# A DISC wake after a caller that said its data ended waits WAKE_GUARD_S
+# alone (_wake_time).
 WAKE_GUARD_S = 1.0
 WAKE_JITTER_S = 1.0
 WAKE_TRIES = 2
@@ -67,10 +69,11 @@ CHAT_WAKE_TRIES = 6
 CHAT_KEEPALIVE_S = KEEPALIVE_S  # CHAT ON: the callee's wakes carry its lines (v1 polled every 2-4 s)
 REPEAT_MAX_S = 3.0  # repeat a timed-out burst identically only if it is this short
 COALESCE_S = 0.1  # CHAT OFF: a short write to an idle link waits this long for more before it goes
-# the callee, with nothing to send, holds its reply this long to a burst
-# that brought its host data and ended the caller's (T_DRAINED): an
-# interactive host's answer (a BBS prompt) then rides it instead of
-# waiting ~5 s for a wake. A write ends the hold. Either station holds its
+# a station with nothing to send holds its reply this long to a burst that
+# brought its host data and ended the peer's (T_DRAINED): an interactive
+# host's answer (a BBS prompt) then rides it, instead of waiting ~5 s for a
+# wake (the callee) or for the callee's reply and another turn (the caller).
+# A write ends the hold. Not in a recovery. Either station holds its
 # next burst as long when CLEANTXBUFFER's limbo has just settled: the host's
 # client, told SETTLED, writes what goes next (after the rest of a record
 # begun on air, if any).
@@ -127,7 +130,8 @@ class Session:
     _last_heard: float = 0.0
     _last_data: float = 0.0
     _idle_wait: float = 0.0
-    _build_at: float | None = None  # the caller's idle poll, or the callee's held reply: built when it goes
+    _build_at: float | None = None  # the caller's idle poll, or a held reply: built when it goes
+    _hold: bool = False  # _build_at is a held reply: the air is not free, and it is a direct reply (a nod)
     _quiet_from: float = 0.0  # callee: the end of its last burst, or the last burst heard since
     _wake_wait: float = 0.0  # callee: silence after _quiet_from before a wake
     _wakes: int = 0  # callee: wake bursts sent since the caller was last heard
@@ -192,6 +196,25 @@ class Session:
         if self._build_at is not None:
             self._build_at = float("-inf")  # the caller's idle poll: a DISC now instead
 
+    def abort(self):
+        """The host's ABORT: closed at once, nothing more sent (a DISC_ACK
+        queued is dropped). The link is kept, so answer_disc() can still
+        answer the peer."""
+        self._close("ABORT")
+
+    def answer_disc(self, rx: B.RxBurst, now: float) -> bool:
+        """A closed session (aborted): whether `rx` is a DISC from its peer
+        under its key, which then gets its DISC_ACK (poll() sends it). Its
+        peer, which never heard of the abort, closes in one exchange instead
+        of trying out its DISCs (#439). Nothing else is taken."""
+        if self.station is None or self.state != CLOSED:
+            return False
+        f = self._session_frame(rx)
+        if f is None or f["sub"] != F.DISC or f["key"] != self.station.key:
+            return False
+        self._on_session_frame(f, now)
+        return True
+
     def write(self, data: bytes):
         st = self.station
         if st is None:
@@ -209,7 +232,8 @@ class Session:
         else:
             self._coalesce_until = None
         if self._build_at is not None:  # an idle poll due: send it now (or at the hold's end), with the data
-            self._build_at = self._coalesce_until if self._coalesce_until is not None else float("-inf")
+            at = self._coalesce_until if self._coalesce_until is not None else float("-inf")
+            self._build_at = min(at, self._build_at) if self._hold else at  # a held reply: never later
             self._idle_wait = 0.0
 
     def read(self) -> bytes:
@@ -250,9 +274,9 @@ class Session:
             self._deadline = None
             self._on_timeout(now)
         if self._build_at is not None and now >= self._build_at and self.state == CONNECTED:
-            self._build_at = None
+            self._build_at, held, self._hold = None, self._hold, False
             if not self._disc(now):
-                self._queue(self.station.build(), now)
+                self._queue(self.station.build(nod=held), now)
                 self.station.answered()
         if (w := self._wake_time()) is not None and now >= w:
             self._wakes += 1
@@ -293,7 +317,14 @@ class Session:
         free for a broadcast burst (the engine's KISS link)."""
         return (self.state == CONNECTED and self.station is not None and self._out is None
                 and self._deadline is None and not self._want_disc and not self._pending_write
-                and not self.station.tx.pending())
+                and not self._hold and not self.station.tx.pending())
+
+    def reply_late(self) -> float:
+        """How late by design the peer's reply to my last burst may come: it
+        may hold it REPLY_HOLD_S if that burst said `drained` (not a DISC's
+        reply). The engine's ReplySlot.late."""
+        st = self.station
+        return REPLY_HOLD_S if self.state == CONNECTED and st is not None and st.sent_drained else 0.0
 
     def next_event(self) -> float | None:
         """The earliest time poll() may do something (for an event loop)."""
@@ -389,6 +420,8 @@ class Session:
         undrained, limbo = len(st.rx.out), st.tx.limbo is not None
         if not st.handle(rx):
             return  # not ours, or unreadable: stay silent (§3)
+        if getattr(rx, "nod", False):
+            self.policy.observe_nod(now)  # the engine measures every other burst (policy.observe)
         self._rx_mode = rx.submode
         if self._follow_start:  # the callee, connected in the robust mode: as the caller started (_robust_start)
             self._follow_start = False
@@ -404,12 +437,16 @@ class Session:
             self._last_data = now  # data moving either way; a sender that hears no data is not idle
         if self._disc(now):
             return
+        recovery = st.peer_reply_lost or st.peer_abandon or st.recovering
+        answer_due = (len(st.rx.out) > undrained and st.peer_drained and not st.tx.pending()
+                      and not self._pending_write and not recovery)  # REPLY_HOLD_S
+        if self._hold and not (answer_due or settled or recovery):
+            return  # another burst while I hold a reply (a duplicate decode, a late nod): the hold stands
         if not self.master:
-            if settled or (len(st.rx.out) > undrained and st.peer_drained and not st.tx.pending()
-                           and not self._pending_write):
-                self._build_at = now + REPLY_HOLD_S  # poll() builds it; write() brings it forward
+            if settled or answer_due:
+                self._build_at, self._hold = now + REPLY_HOLD_S, True  # poll() builds it; write() brings it forward
             else:
-                self._build_at = None
+                self._build_at, self._hold = None, False
                 self._queue(st.build(nod=True), now)  # a direct reply: where the peer looks for a nod
                 st.answered()
             return
@@ -418,16 +455,16 @@ class Session:
         # writes meanwhile rides it (write() also brings it forward).
         # a burst while the idle poll waits is the callee's wake: answer it
         # at once even without data in it (its policy may have sent control only)
-        woke, self._build_at = self._build_at is not None, None
+        woke = self._build_at is not None and not self._hold
+        self._build_at, self._hold = None, False
         # the peer's reply was lost: it may hold data I never heard of. An
         # abandon re-sliced data the peer holds, maybe in a control-only
         # (escalated) burst: idling would leave it to wake me ~5 s later.
         # The same in a recovery (link.Station.recovering)
-        busy = (st.tx.pending() or st.last_rx_data or bool(self._pending_write) or woke or st.peer_reply_lost
-                or st.peer_abandon or st.recovering)
-        if busy and settled:
+        busy = st.tx.pending() or st.last_rx_data or bool(self._pending_write) or woke or recovery
+        if answer_due or (busy and settled):
             self._idle_wait = 0.0
-            self._build_at = now + REPLY_HOLD_S  # poll() builds it; write() brings it forward
+            self._build_at, self._hold = now + REPLY_HOLD_S, True  # poll() builds it; write() brings it forward
         elif busy:
             self._idle_wait = 0.0
             self._queue(st.build(nod=True), now)  # a direct reply: where the peer looks for a nod
@@ -515,11 +552,20 @@ class Session:
         disc = self._want_disc and not st.tx.pending()
         if not self._wakes and not disc and (st.data_in_flight() or not st.tx.pending()):
             return None
-        return max(self._quiet_from + self._wake_wait, self._coalesce_until or float("-inf"))
+        wait = self._wake_wait
+        if disc and not self._wakes and st.peer_drained and not st.recovering:
+            # the caller said its data ended and all of it is here, and my
+            # last burst left it nothing to answer: it idles to a keepalive,
+            # so the DISC goes after the guard alone, not the whole wake
+            # wait (~5 s: LinBPQ ABORTs 3 s after DISCONNECT, #439). Only a
+            # lost reply has the caller retry meanwhile: a collision then
+            # costs a DISC try
+            wait = WAKE_GUARD_S
+        return max(self._quiet_from + wait, self._coalesce_until or float("-inf"))
 
     def _close(self, why: str, final: B.TxBurst | None = None, now: float = 0.0):
         """-> None. `final`: one last burst to send (a DISC_ACK)."""
-        self._build_at = None
+        self._build_at, self._hold = None, False
         if self.state != CLOSED:
             self.events.append(f"DISCONNECTED {why}")
             if self.station is not None:
@@ -589,6 +635,10 @@ class Session:
             else:
                 self._queue(self._disc_burst(), now)
         elif self.state == CONNECTED:
+            if self._disc(now):
+                # the host's DISCONNECT came while this burst (an idle poll)
+                # was out: a DISC now, not poll retries until LINK_LOST (#439)
+                return
             # an identical repeat only after a short burst: after a long one,
             # the lost reply is likelier and a poll recovers it for ~1 s
             # instead of the whole burst again (linksim: repeats of 12 s

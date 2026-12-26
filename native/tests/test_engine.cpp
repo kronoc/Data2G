@@ -1,14 +1,16 @@
 // arq::Engine with no Python: two engines through a noisy channel in sync
-// mode (a session, KISS, the recorder's files), the worker's header
-// latency with a 1.5 s decode in flight, the worker's bounded queue (a stalled
-// decode: blocks dropped, logged, the engine recovers), and two worker-mode
-// engines in real time. Parity with data2g/arq/engine.py is tests/test_native_engine.py's
+// mode (a session, KISS, the recorder's files), the worker hearing a header
+// while a decode is in flight, the worker's bounded queue (a stalled decode:
+// blocks dropped, logged, the engine recovers), and two worker-mode engines
+// in real time. Parity with data2g/arq/engine.py is tests/test_native_engine.py's
 // (a C++ engine against a Python one) and the --native substitution's.
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <complex>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <filesystem>
@@ -18,8 +20,10 @@
 #include <vector>
 
 #include "arq/engine.hpp"
+#include "arq/sounding.hpp"
 #include "constellation/constellation.hpp"
 #include "cpm/cpm.hpp"
+#include "front/front.hpp"
 #include "modem/modem.hpp"
 #include "check.hpp"
 
@@ -34,7 +38,7 @@ namespace {
 constexpr double LINK_G = config::PROFILE == "hf" ? 2.2 : config::FM_TX_PEAK;
 
 constexpr int BLOCK = config::FS / 10;
-// Sanitizers slow everything several-fold: wall-clock latency bounds are off.
+// Sanitizers slow everything several-fold: a longer watchdog.
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 constexpr bool TSAN = true;
 #else
@@ -442,18 +446,47 @@ void units() {
     check::equal(json_str("a\"b"), std::string("\"a\\\"b\""), "json string");
 }
 
-// A burst decode that takes 1.5 s (a long DD pass), on the session stage: the next header
-// arrives ~1 s after a decode starts (protocol 15), so a 1 s one only just overlapped it.
-class SlowEngine : public Engine {
+// A burst decode that starts, then waits until released: one of any length, with no clock in it. Nothing
+// but the test's hang limit ends the wait.
+class HeldEngine : public Engine {
 public:
     using Engine::Engine;
-    ~SlowEngine() override { stop(); }
+    ~HeldEngine() override {
+        release();
+        stop();
+    }
+    void release() {
+        std::lock_guard lock(mu_);
+        released_ = true;
+        cv_.notify_all();
+    }
+    // Waits for a decode to start; false: none did in HANG_S.
+    bool started() {
+        std::unique_lock lock(mu_);
+        return cv_.wait_for(lock, HANG_S, [&] { return started_; });
+    }
+    // No decode got past the hold by itself.
+    bool held() {
+        std::lock_guard lock(mu_);
+        return started_ && !released_ && !gave_up_;
+    }
 
 protected:
     void hear_burst(receiver::BurstEvent& ev, double t) override {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        {
+            std::unique_lock lock(mu_);
+            started_ = true;
+            cv_.notify_all();
+            if (!cv_.wait_for(lock, HANG_S, [&] { return released_; })) gave_up_ = true;
+        }
         Engine::hear_burst(ev, t);
     }
+
+private:
+    static constexpr std::chrono::seconds HANG_S{300};  // only a broken engine waits this long (the watchdog's is 600)
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool started_ = false, released_ = false, gave_up_ = false;
 };
 
 // Two bursts 0.1 s apart in noise.
@@ -474,50 +507,44 @@ std::vector<double> two_bursts() {
     return y;
 }
 
-// The block in which BUSY rises for the second burst, and how late (wall
-// seconds past that block's arrival at real time) step() returned it.
-template <typename E>
-std::pair<int, double> second_header(E& e, const std::vector<double>& y, bool paced, int want = -1) {
-    const auto t0 = clk::now();
+// The block in which BUSY rises for the second burst (-1: never), fed as fast as step() takes it. fed(i)
+// runs after each block before that.
+template <typename Fed>
+int second_header(Engine& e, const std::vector<double>& y, Fed fed) {
     int edges = 0;
     bool was = false;
     for (std::size_t i = 0; (i + 1) * BLOCK <= y.size(); ++i) {
-        const auto due = t0 + std::chrono::milliseconds(100 * (i + 1));
-        if (paced) std::this_thread::sleep_until(due);
         e.step(std::span<const double>(y).subspan(i * BLOCK, BLOCK));
         const bool busy = e.busy();
-        if (busy && !was && ++edges == 2) {
-            const int at = want >= 0 ? want : static_cast<int>(i);
-            const auto arrived = t0 + std::chrono::milliseconds(100 * (at + 1));
-            return {static_cast<int>(i), std::chrono::duration<double>(clk::now() - arrived).count()};
-        }
+        if (busy && !was && ++edges == 2) return static_cast<int>(i);
         was = busy;
+        fed(static_cast<int>(i));
     }
-    return {-1, 0.0};
+    return -1;
 }
 
-void worker_latency() {
-    check::current_step = "worker: header latency";
+// With the worker, a decode in flight holds up nothing: the next burst's header is heard in the block it is in.
+void worker_hears_during_a_decode() {
+    check::current_step = "worker: a header during a decode";
     const auto y = two_bursts();
     Engine ref("W1AW");
-    const int j = second_header(ref, y, false).first;
-    check::is_true(j > 0, "two headers heard");
-    EngineConfig cs, cw;
-    cw.worker = true;
-    SlowEngine sync_e("W1AW", cs), worker_e("W1AW", cw);
-    const auto [js, late_sync] = second_header(sync_e, y, true, j);
-    const auto [jw, late_worker] = second_header(worker_e, y, true, j);
-    std::printf("second header, 1.5 s decode in flight: %.3f s late in sync mode, %.3f s with the worker\n", late_sync,
-                late_worker);
-    check::equal(js, j, "sync: same block");
-    check::equal(jw, j, "worker: same block");
-    check::is_true(late_worker < late_sync, "the worker hears it sooner");
-    // Absolute wall-clock bounds: not on shared CI runners (macOS under
-    // Rosetta missed 0.15 s); the relative check above runs everywhere.
-    if (!TSAN && !std::getenv("CI")) {
-        check::is_true(late_worker < 0.15, "worker: on time");
-        check::is_true(late_sync > 0.15, "sync: held by the decode");
-    }
+    int heard = 0, decode_at = -1;  // the block whose step() decoded the first burst
+    ref.set_on_burst([&](const BurstHeard&) { ++heard; });
+    const int want = second_header(ref, y, [&](int i) {
+        if (heard && decode_at < 0) decode_at = i;
+    });
+    check::is_true(decode_at >= 0 && decode_at < want, "the second header comes after the first decode starts");
+    EngineConfig c;
+    c.worker = true;
+    c.max_backlog_s = 2.0 * static_cast<double>(y.size()) / config::FS;  // fed flat out: none dropped
+    HeldEngine e("W1AW", c);
+    bool started = false;
+    const int got = second_header(e, y, [&](int i) {
+        if (i == decode_at) started = e.started();
+    });
+    check::is_true(started, "the first decode started");
+    check::is_true(e.held(), "and was still in flight at the second header");
+    check::equal(got, want, "heard in its own block");
 }
 
 // A burst decode that hangs until released (a stalled worker).
@@ -737,6 +764,146 @@ void live_preview() {
 
 }  // namespace
 
+// A 200 Hz head of a mode nobody knows states 12 s (#507): BUSY to its end from the receiver stage, and the queued
+// KISS burst waits it out past its 3 s busy limit, on the worker.
+void worker_stated_hold() {
+    check::current_step = "worker: a stated hold";
+    const auto index = static_cast<int>(std::find_if(front::HOLD_S.begin(), front::HOLD_S.end(), [](double s) { return s >= 12.0; })
+                                        - front::HOLD_S.begin());
+    const auto sym = front::narrow_head_symbols(front::FloorHeader::of((9 << 6) | index));
+    const auto x = cpm::tones(front::floor_grid(), std::vector<int>(sym.begin(), sym.end()), 0.0, front::NARROW_OFFSET_HZ);
+    const auto end = 2 * config::FS + static_cast<std::size_t>(front::HOLD_S[static_cast<std::size_t>(index)] * config::FS);
+    std::vector<double> y(2 * config::FS, 0.0);
+    y.insert(y.end(), x.begin(), x.end());
+    y.resize(end + 10 * config::FS, 0.0);
+    std::mt19937 rng(11);
+    std::normal_distribution<double> noise(0.0, 1.0);
+    for (double& v : y) v += noise(rng);
+    kisslink::KissLink link;
+    link.busy_limit_s = 3.0;
+    link.persist = 255;
+    EngineConfig c;
+    c.worker = true;
+    c.max_backlog_s = 2.0 * static_cast<double>(y.size()) / config::FS;  // fed flat out: none dropped
+    c.kiss = &link;
+    Engine e("W1AW", c);
+    // the worker's: blocks done, and the audio heard when it first keyed, in its own samples
+    std::mutex mu;
+    std::condition_variable cv;
+    std::size_t done = 0;
+    std::int64_t first = 0;
+    e.set_after_block([&](bool ptt) {
+        std::lock_guard lock(mu);
+        ++done;
+        if (ptt && !first) first = e.n();
+        cv.notify_all();
+    });
+    bool held = true, over = true;
+    for (std::size_t i = 0; i + BLOCK <= y.size(); i += BLOCK) {
+        const std::size_t at = i + BLOCK;
+        if (at == 6 * static_cast<std::size_t>(config::FS)) e.post([&] { link.enqueue(bytes(20, 3)); });
+        e.step(std::span<const double>(y).subspan(i, BLOCK));
+        if (at > 5 * static_cast<std::size_t>(config::FS) && at < end) held = held && e.channel_busy();
+        if (at > end + BLOCK) over = over && !e.channel_busy();
+    }
+    {
+        std::unique_lock lock(mu);  // (only a hang waits this long)
+        check::is_true(cv.wait_for(lock, std::chrono::seconds(300), [&] { return done == y.size() / BLOCK; }), "all of it processed");
+    }
+    e.stop();
+    check::is_true(held, "BUSY to the end it states");
+    check::is_true(over, "and no longer");
+    check::is_true(first >= static_cast<std::int64_t>(end), "the KISS burst goes, and not under it");
+}
+
+// The live sounding: the whole sequence on one PTT, turned down rather than queued, cancelled without
+// touching the session.
+void sounding_tx() {
+    check::current_step = "sounding";
+    const std::vector<double> silence(BLOCK, 0.0);
+    const auto refusal = [](Engine& e) -> std::string {
+        try {
+            e.send_sounding("W1AW", "wide", 2, false);
+        } catch (const std::runtime_error& ex) {
+            return ex.what();
+        }
+        return "";
+    };
+    {
+        Engine e("W1AW");
+        e.cw_id = "add";
+        e.listen();
+        e.step(silence);
+        check::equal(refusal(e), std::string(), "an idle station sends");
+        check::equal(refusal(e), std::string(), "asked again while on air: nothing");
+        auto o = e.step(silence);
+        check::is_true(o.ptt && o.tx_burst && e.sounding(), "keyed on the next block");
+        const std::size_t total = sounding::samples("W1AW", "wide") + static_cast<std::size_t>(e.ptt_delay());
+        check::is_true(o.tx_burst && o.tx_burst->size() == total, "the whole sequence, after the PTT delay");
+        int steps = 1;
+        bool restarted = false;
+        while (o.ptt && steps < 10000) {
+            o = e.step(silence);
+            restarted |= o.tx_burst != nullptr;
+            ++steps;
+        }
+        check::is_true(!restarted && steps == static_cast<int>((total + BLOCK - 1) / BLOCK), "one PTT, start to end");
+        check::is_true(!e.sounding() && e.session().state == SessionState::LISTEN, "then listening as before");
+    }
+    {
+        Engine e("W1AW");
+        e.listen();
+        e.step(silence);
+        e.send_sounding("W1AW", "narrow", 2, true);
+        for (int i = 0; i < 5; ++i) e.step(silence);
+        e.connect("W2AW", 2);  // an application calls meanwhile
+        e.cancel_sounding();
+        auto o = e.step(silence);
+        check::is_true(o.tx_abort && !e.sounding(), "cancel: off the air at once");
+        check::is_true(e.session().state == SessionState::CONNECTING, "the call goes on");
+        for (int i = 0; i < 50 && !o.ptt; ++i) o = e.step(silence);
+        check::is_true(o.ptt, "and gets its turn");
+        check::equal(refusal(e), std::string("the modem is transmitting"), "no sounding over a burst of ours");
+        e.cancel_sounding();
+        check::is_true(e.step(silence).ptt, "cancel leaves other bursts alone");
+        while (o.ptt) o = e.step(silence);
+        check::equal(refusal(e), std::string("a session is under way"), "nor in a session");
+    }
+    {  // unkeyed between bursts: each ID and burst handed over whole, on the sequence's own times
+        Engine e("W1AW");
+        e.step(silence);
+        e.send_sounding("W1AW", "wide", 1, true);
+        const auto sounds = sounding::sounds("W1AW", "wide", 1);
+        const auto delay = static_cast<std::size_t>(e.ptt_delay());
+        std::size_t pos = 0, seen = 0, last = 0;
+        bool timed = true, apart = true;
+        for (auto o = e.step(silence); o.ptt; o = e.step(silence), pos += BLOCK) {
+            if (!o.tx_burst) continue;
+            timed &= seen < sounds.size() && o.tx_from == pos && o.tx_from <= sounds[seen].first &&
+                     sounds[seen].first < pos + BLOCK && o.tx_to == sounds[seen].second + delay;
+            apart &= !seen || static_cast<double>(o.tx_from - last) > 0.8 * config::FS;
+            last = o.tx_to;
+            ++seen;
+        }
+        check::equal(seen, sounds.size(), "a key-up for every ID and burst");
+        check::is_true(timed, "each from the block its PTT delay starts in, to its end");
+        check::is_true(apart, "most of a second unkeyed between them");
+    }
+    {
+        Engine e("W1AW"), far("W2AW");
+        far.send_cq("W2AW", 2);
+        std::mt19937 rng(1);
+        std::normal_distribution<double> noise(0.0, 0.01);
+        for (int i = 0; i < 100 && !e.channel_busy(); ++i) {
+            auto x = far.step(silence).audio;
+            for (double& v : x) v += noise(rng);
+            e.step(x);
+        }
+        check::equal(refusal(e), std::string("the frequency is in use"), "nor over a burst heard");
+        check::is_true(!e.step(silence).ptt, "nothing is queued for later");
+    }
+}
+
 int main() {
     check::report_crashes_instead_of_prompting();
     check::Watchdog dog(TSAN ? 1800 : 600, "test_engine");
@@ -745,6 +912,7 @@ int main() {
     recorder_async(dir / "rec");
     tx_burst_and_abort();
     streamed_tx();
+    if constexpr (config::PROFILE == "hf") sounding_tx();
     noise_rule_config();
     nods_setting();
     nofront_setting();
@@ -753,8 +921,9 @@ int main() {
     turnaround_budget();
     sync_session(dir);
     sync_kiss();
-    worker_latency();
+    worker_hears_during_a_decode();
     worker_backlog();
+    if (front::enabled()) worker_stated_hold();
     worker_session();
     live_preview();
     std::filesystem::remove_all(dir);

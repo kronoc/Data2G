@@ -352,22 +352,73 @@ def test_gate_takes_the_second_model_on_flat_low_snr_channels():
     assert sh.gate() is not P.outcome_model(P.GATE[0])  # fading: the median spread over the gate
 
 
-def test_fast_region_takes_the_third_model_on_fast_fading_near_0_db():
+def test_fast_region_takes_the_third_model_on_fast_fading():
     """predictor.FAST: its model when the median spread_est is at least
-    FAST_SPREAD_HZ and snr_est in [FAST_SNR_LO_DB, FAST_SNR_HI_DB); the
-    installed one outside."""
+    FAST_SPREAD_HZ (and snr_est in [FAST_SNR_LO_DB, FAST_SNR_HI_DB): every
+    SNR); the installed one under it."""
     if P.FAST is None:
         import pytest
 
-        pytest.skip("fast region off (DATA2G_OUTCOME_FAST / DATA2G_OUTCOME_MODEL)")
+        pytest.skip("fast region off (DATA2G_OUTCOME_FAST / DATA2G_OUTCOME_MODEL / FM)")
     sh = G.GearShifter()
-    for _ in range(P.GATE_HIST):
-        sh.observe(measured(P.FAST_SNR_LO_DB + 1, 2.0), "qpsk-r1/2", 1.0)
+    for t in range(P.GATE_HIST):
+        sh.observe(measured(5.0, P.FAST_SPREAD_HZ + 1), "qpsk-r1/2", float(t))
     assert sh.gate() is P.outcome_model(P.FAST[0])
-    sh.observe(measured(P.FAST_SNR_HI_DB, 2.0), "qpsk-r1/2", 2.0)
-    assert sh.gate() is None  # SNR at the top edge
-    sh.observe(measured(P.FAST_SNR_LO_DB - 0.5, 2.0), "qpsk-r1/2", 3.0)
-    assert sh.gate() is None  # under the bottom edge
+    for t in range(P.GATE_HIST):
+        sh.observe(measured(5.0, P.FAST_SPREAD_HZ - 1), "qpsk-r1/2", 10.0 + t)
+    assert sh.gate() is None
+
+
+def _fast_pick(doppler):
+    """The recommendation after GATE_HIST w48 bursts at 0 dB and this Doppler."""
+    g = G.GearShifter()
+    for t in range(P.GATE_HIST):
+        g.observe(measured(0.0, doppler, "w48"), "w48-qpsk-r1/3", float(t))
+    return G.decode(g.recommend(station(2))[0])
+
+
+@pytest.mark.hf_only("HF's outcome model (FM predicts from thresholds, M6)")
+def test_fast_ofdm_rule_keeps_ofdm_data_off_fast_fading():
+    """FAST_OFDM_*: while the peer's median spread_est is at least
+    FAST_OFDM_SPREAD_HZ, the OFDM data modes' P(usable) is shifted by
+    FAST_OFDM_LOGIT: at 0 dB and 30 Hz, CPM (#368)."""
+    assert G.MODES[_fast_pick(30.0)].family == "cpm"
+
+
+@pytest.mark.hf_only("HF's outcome model (FM predicts from thresholds, M6)")
+@pytest.mark.python_only("DATA2G_FAST_OFDM_LOGIT, a study switch, is Python's alone")
+def test_fast_ofdm_rule_is_what_keeps_ofdm_off(monkeypatch):
+    """Without the rule the model alone picks w48-qpsk-r1/5 at 0 dB and 30 Hz,
+    which decodes nothing there; at 10 Hz the rule is off: the same pick."""
+    assert G.MODES[_fast_pick(30.0)].family == "cpm"
+    at10 = _fast_pick(10.0)
+    monkeypatch.setattr(G, "FAST_OFDM_LOGIT", 0.0)
+    assert _fast_pick(30.0) in G.FAST_OFDM_MODES
+    assert _fast_pick(10.0) == at10
+
+
+def _after_cpm_bursts(snr_db=-6.0):
+    """A shifter that heard G.CPM_FLOOR_HIST fsk8r50 bursts on a flat channel."""
+    g = G.GearShifter()
+    for t in range(G.CPM_FLOOR_HIST):
+        g.observe(measured(snr_db, 0.05, "n10"), "fsk8r50-r1/2", float(t))
+    return g
+
+
+def test_cpm_floor_is_off_by_default():
+    """CPM_FLOOR_DEFAULT is None: flat-channel CPM bursts under -4 dB leave
+    OFDM data allowed (the 2026-12-14 sweep's BW500 AWGN -5 latch)."""
+    assert G.CPM_FLOOR_DEFAULT is None
+    assert not _after_cpm_bursts().cpm_floor()
+
+
+@pytest.mark.python_only("DATA2G_CPM_FLOOR, a study switch, is Python's alone")
+def test_cpm_floor_when_on_latches_cpm_on_a_flat_channel(monkeypatch):
+    """Turned on (snr:-4:1), a CPM burst counts as FLOOR_CPM_SPREAD_HZ, so on a
+    flat channel the floor holds once CPM bursts read under -4 dB."""
+    monkeypatch.setattr(G, "CPM_FLOOR", ("snr", -4.0, 1.0))
+    assert _after_cpm_bursts().cpm_floor()
+    assert not _after_cpm_bursts(-2.0).cpm_floor()
 
 
 def test_cnp_outcome_model_takes_one_input_or_many(tmp_path):
@@ -719,3 +770,33 @@ def test_note_harq_requires_all_mi_keys_without_skipping_refine_measured():
     assert b2.handle(FakeRx(tx.submode, tx.slots, set(range(n_ctl)), upd=upd))
     assert len(b2.policy.updated) == 1 and b2.policy.updated[0]["snr_est"] == 5.0
     assert len(b2.rx.harq) == len(tx.slots) - n_ctl and b2.rx.submode == tx.submode
+
+
+@pytest.mark.hf_only("HF's outcome model and CPM modes")
+def test_a_run_of_nods_asks_for_a_measured_reply():
+    """Measured in a CPM band, the shifter asks for a CPM reply, which the
+    peer nods in: nothing measured comes back to revisit the choice (issue
+    #460). After NOD_PROBE_AFTER nods it asks for the cheapest non-CPM
+    reply; a nod after that (no measurement came) doubles the wait; a
+    measured burst starts the count again."""
+    g = G.GearShifter()
+    st = G.StationView(cap=2, last_rx_data=False, tx_end=24.0)
+
+    def reply_cpm():
+        return G.is_cpm(G.MODES[G.decode(g.recommend(st)[2])])
+
+    g.observe(measured(-4.0, 0.5), "fsk32r62-r2/3", 0.0)
+    assert reply_cpm()
+    for k in range(1, G.NOD_PROBE_AFTER):
+        g.observe_nod(float(k))
+        assert reply_cpm()
+    g.observe_nod(float(G.NOD_PROBE_AFTER))
+    assert not reply_cpm()  # the probe
+    assert not reply_cpm()  # asked again for the same burst (a repeat, a poll): the same answer
+    for k in range(G.NOD_PROBE_AFTER + 1, 2 * G.NOD_PROBE_AFTER):
+        g.observe_nod(float(k))  # the probe failed: nods again
+        assert reply_cpm()
+    g.observe_nod(float(2 * G.NOD_PROBE_AFTER))
+    assert not reply_cpm()  # the second probe, twice as far apart
+    g.observe(measured(-4.0, 0.5), "fsk32r62-r2/3", 20.0)
+    assert reply_cpm() and (g.nod_run, g.probe_next) == (0, G.NOD_PROBE_AFTER)

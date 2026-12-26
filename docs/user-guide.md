@@ -1,6 +1,6 @@
 # Data2G User's Guide
 
-For Data2G 1.0.0-beta1.
+For Data2G 1.0.0-beta4.
 
 Data2G is a data modem for HF amateur radio. It turns the audio going in and out of your SSB transceiver into a reliable data link, so that other programs can chat, send email, or move files over the air. It is free, open source, and has no speed restrictions.
 
@@ -68,8 +68,8 @@ Downloads are on the [Releases page](https://github.com/arodland/Data2G/releases
 
 Download one of:
 
-- `data2g-1.0.0-beta1-windows-x64-setup.exe`: the installer. It installs to `C:\Program Files\Data2G`, adds a Start Menu entry, and can add a desktop shortcut. It needs administrator rights.
-- `data2g-1.0.0-beta1-windows-x64-portable.zip`: no installation. Unzip it anywhere and run `data2g-gui.exe`.
+- `data2g-1.0.0-beta4-windows-x64-setup.exe`: the installer. It installs to `C:\Program Files\Data2G`, adds a Start Menu entry, and can add a desktop shortcut. It needs administrator rights.
+- `data2g-1.0.0-beta4-windows-x64-portable.zip`: no installation. Unzip it anywhere and run `data2g-gui.exe`.
 
 The Start Menu entry opens the GUI. The other programs (`data2g-host.exe`, `data2g-web.exe`) are in the same folder and are run from a Command Prompt or PowerShell window.
 
@@ -77,8 +77,8 @@ The Start Menu entry opens the GUI. The other programs (`data2g-host.exe`, `data
 
 Download the `.dmg` for your Mac:
 
-- `data2g-1.0.0-beta1-macos-arm64.dmg` for Apple Silicon (M1 and later).
-- `data2g-1.0.0-beta1-macos-x86_64.dmg` for Intel Macs.
+- `data2g-1.0.0-beta4-macos-arm64.dmg` for Apple Silicon (M1 and later).
+- `data2g-1.0.0-beta4-macos-x86_64.dmg` for Intel Macs.
 
 Open it and drag Data2G to Applications. The first time Data2G opens the sound card, macOS asks for permission to use the microphone. Say yes: that is how Data2G hears your radio.
 
@@ -93,22 +93,22 @@ The command-line programs live inside the app bundle:
 
 Download the AppImage for your machine:
 
-- `data2g-1.0.0-beta1-linux-x86_64.AppImage` for Intel and AMD PCs.
-- `data2g-1.0.0-beta1-linux-aarch64.AppImage` for 64-bit ARM, including the Raspberry Pi 4 and 5.
-- `data2g-1.0.0-beta1-linux-armhf.AppImage` for 32-bit ARM: a Raspberry Pi running a 32-bit OS (section 10).
+- `data2g-1.0.0-beta4-linux-x86_64.AppImage` for Intel and AMD PCs.
+- `data2g-1.0.0-beta4-linux-aarch64.AppImage` for 64-bit ARM, including the Raspberry Pi 4 and 5.
+- `data2g-1.0.0-beta4-linux-armhf.AppImage` for 32-bit ARM: a Raspberry Pi running a 32-bit OS (section 10).
 
 Make it executable and run it:
 
 ```
-chmod +x data2g-1.0.0-beta1-linux-x86_64.AppImage
-./data2g-1.0.0-beta1-linux-x86_64.AppImage
+chmod +x data2g-1.0.0-beta4-linux-x86_64.AppImage
+./data2g-1.0.0-beta4-linux-x86_64.AppImage
 ```
 
 With no arguments the AppImage opens the GUI. Put `host` or `web` first to run one of the other front ends:
 
 ```
-./data2g-1.0.0-beta1-linux-x86_64.AppImage host --help
-./data2g-1.0.0-beta1-linux-x86_64.AppImage web
+./data2g-1.0.0-beta4-linux-x86_64.AppImage host --help
+./data2g-1.0.0-beta4-linux-x86_64.AppImage web
 ```
 
 There is also a `.tar.gz` for each architecture. Unpack it and run the `data2g` launcher inside, which takes the same `host` and `web` arguments.
@@ -151,11 +151,11 @@ If a `data2g.conf` sits in the same folder as the program, Data2G uses that file
 
 ![The Data2G main window during a contact](user-guide-img/gui-main.png)
 
-Start it from the Start Menu, the Applications folder, or the AppImage. The first time, open **Settings...** and enter your callsign and your radio's details (section 4). Section 7 explains what is on the screen.
+Start it from the Start Menu, the Applications folder, or the AppImage. The first time, open **Settings…** and enter your callsign and your radio's details (section 4). Section 7 explains what is on the screen.
 
 ### The web UI
 
-![The web UI's Monitor tab during a contact](user-guide-img/web-monitor.png)
+![The web UI's Modem tab during a contact](user-guide-img/web-monitor.png)
 
 Start `data2g-web`. From a terminal, the first run asks you to choose a password. Then open `http://127.0.0.1:8400/` in a browser on the same machine and log in.
 
@@ -169,7 +169,7 @@ and browse to `http://<the radio computer's address>:8400/`. `--web-port` change
 
 About the password:
 
-- The page stays locked until a password is set. Set or change it with `data2g-web --set-password` (this works while `data2g-web` is running), or in the GUI under Settings, Station, **Web UI password**.
+- The page stays locked until a password is set. Set or change it with `data2g-web --set-password` (this works while `data2g-web` is running), or in the GUI under Settings, Computer, **Web UI password**.
 - Changing the password logs out every browser.
 - The connection is not encrypted. Use `--web-listen 0.0.0.0` only on a network you trust, such as your home LAN. Don't expose it to the internet.
 
@@ -194,18 +194,27 @@ data2g-host --mycall W1AW --input-device USB --output-device USB \
 
 ## 4. Connecting to your radio
 
-Data2G needs three connections to the radio: audio from the receiver, audio to the transmitter, and a way to switch between receive and transmit (PTT). In the GUI these are all on the **Rig** tab of the settings dialog. The web UI has the same fields on its Settings tab.
+Data2G needs three connections to the radio: audio from the receiver, audio to the transmitter, and a way to switch between receive and transmit (PTT). In the GUI these are all on the **Radio** tab of the settings dialog. The web UI has the same fields on its Settings tab.
 
-![The Rig tab of the settings dialog](user-guide-img/gui-settings-rig.png)
+![The Radio tab of the settings dialog](user-guide-img/gui-settings-rig.png)
 
-Start with **Radio interface**. The most common configuration is **Sound card + Hamlib**. **TCI** is for SDR radios whose software offers a TCI server (see below).
+Start with **Radio interface**. The most common configuration is **Sound card**. **TCI** is for SDR radios whose software offers a TCI server (see below). With a sound card, the tab asks two more questions: which rig Data2G talks to over CAT, if any, and what keys the transmitter. Each shows only the fields its answer needs.
+
+| Your setup | Radio | Keyed by |
+|---|---|---|
+| A radio with CAT (USB cable or rigctld) | your model | CAT |
+| CAT, keyed by DTR or RTS on the same cable | your model | DTR or RTS, Port empty |
+| An interface keyed by a serial line (Digirig and the like), no CAT | None | DTR or RTS, and its Port |
+| A CM108 interface (DRA, AIOC, TOADs DI...), no CAT | None | CM108 |
+| A radio or interface that keys on audio (VOX, SignaLink) | None, or your model | None (VOX or the application) |
+| An application that keys the radio itself | None, or your model | None (VOX or the application) |
 
 ### Audio
 
 - **Input**: the sound device that carries the radio's receive audio.
 - **Output**: the sound device that feeds the radio's transmit audio.
 - **Sample rate**: leave it at 48000 unless your device needs something else.
-- **Output volume**: Data2G's transmit level in dB, at most 0. At 0 dB, the loudest peak a mode can produce is at the sound card's full scale, so a transmission's own peak sits at or up to about 0.6 dB under it (the level is set before the burst is built). Lower it to bring your radio's drive down, or if your sound card distorts when driven to full scale.
+- **Transmit level**: Data2G's transmit level in dB, at most 0. At 0 dB, a transmission's peaks are held at the sound card's full scale: the level is set before the burst is built, and a smooth limiter trims the few peaks that would go past it. A short burst can sit a little under (rarely more than 0.3 dB). Lower it to bring your radio's drive down, or if your sound card distorts when driven to full scale.
 
 For a radio with a built-in USB sound card, both devices usually have "USB Audio" in their names. Pick the radio's device for both, not your computer's speakers and microphone.
 
@@ -213,17 +222,22 @@ For a radio with a built-in USB sound card, both devices usually have "USB Audio
 
 Data2G uses the Hamlib library, which is built in, to control the radio. You don't need to install anything else.
 
-- **Use rig control**: untick this if Data2G should never key the radio. That suits a receive-only monitoring station. It also suits the less common setup where the client application keys the radio itself: Data2G tells the application when to key and unkey, and the application does it.
-- **Rig**: your radio model. Start typing the model number ("7300") to search the list.
+**Rig control (CAT)**
+
+- **Radio**: your radio model. Start typing the model number ("7300") to search the list. **None** means no CAT: Data2G only keys the transmitter, or doesn't key at all. Picking a radio makes CAT the PTT if PTT was None; picking None does the reverse.
 - **Device**: the serial port the radio's CAT interface appears as (`COM5`, `/dev/ttyUSB0`), or `host:port` for a networked rig.
 - **Serial**: baud rate and line settings. "Default" uses the usual values for the model. If CAT doesn't respond, set the baud rate to match the radio's menu.
-- **PTT**: how to key the transmitter.
-  - **CAT**: a command over the CAT link. The usual choice for modern radios.
-  - **DTR** or **RTS**: a serial control line, as used by many interface boxes. If the line is on a different serial port from CAT, enter it under **Port**.
-  - **CM108 GPIO**: a pin of the USB sound chip in a CM108-based interface, such as the TOADs Digital Interface and its daughterboards, the DRA series, or a home-built CM108 board. Linux only for now. **Port** is the chip's `/dev/hidrawN`; leave it empty and Data2G finds it, as long as only one CM108 is plugged in (hover over the field to see the ones it found). **GPIO** is the pin that keys: 3 on almost every interface. The rig can still be your radio's model for CAT, or Hamlib's Dummy if there is no CAT cable. See "CM108 interfaces on Linux" below for the one-time permission setup.
-  - **VOX**: Data2G never keys. The radio (or an interface such as a SignaLink) keys itself when it hears transmit audio.
-- **Transmit audio**: on radios with both a microphone input and a rear data input, which one a CAT key-up selects.
 - **Frequency poll**: if set above zero, Data2G reads the dial frequency this often and shows it in the main window. It is only for display.
+
+**PTT**
+
+- **Keyed by**: how to key the transmitter.
+  - **None (VOX or the application)**: Data2G never keys. Either the radio (or an interface such as a SignaLink) keys itself when it hears transmit audio, or the application keys it, following the `PTT ON` and `PTT OFF` messages Data2G sends on the command port. With the radio also None, Data2G uses no rig control at all. That also suits a receive-only monitoring station.
+  - **CAT**: a command over the CAT link. The usual choice for modern radios. Offered only when a rig is chosen.
+  - **DTR** or **RTS**: a serial control line, as used by many interface boxes. **Port** is the serial port whose line keys. Leave it empty to use the CAT rig's own port.
+  - **CM108**: a pin of the USB sound chip in a CM108-based interface, such as the TOADs Digital Interface and its daughterboards, the DRA series, the AIOC, or a home-built CM108 board. **Interface** lists the ones plugged in, by product name, sound card and USB port. Data2G remembers the USB port, so keep the interface in the same socket. "(the only one plugged in)" works whenever there is just one. **Refresh** lists them again after you plug one in. **Pin** is the GPIO that keys: 3 on almost every interface. On Linux, see "CM108 interfaces on Linux" below for the one-time permission setup. Windows and macOS need no setup.
+- **Hold**: a control line held high or low for the whole session, for an interface powered from it. With DTR or RTS PTT it is the other line on the PTT port. Otherwise both lines on a serial CAT port. "Neither" leaves the line as the system opened the port.
+- **Transmit audio**: on radios with both a microphone input and a rear data input, which one a CAT key-up selects.
 
 If another program already controls the radio, there are two ways to share it. Run `rigctld` (Hamlib's network daemon) and choose the rig **Hamlib NET rigctl** (model 2) in Data2G, with the device left empty for `localhost:4532`. This is the default rig on a fresh install. Or let the other program own the radio and set Data2G's PTT to VOX.
 
@@ -239,7 +253,7 @@ echo 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0d8c", GROUP="dialout", MODE="0660"
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-Then unplug the interface and plug it back in. (`0d8c` is C-Media's vendor id; Direwolf users may already have a rule like this.) On the headless host the same settings are `--ptt-method cm108`, with `--ptt-device /dev/hidrawN` and `--ptt-gpio N` if the defaults don't fit. For example, a Xiegu G90 with a TOADs DI8 and the G90's CAT cable:
+Then unplug the interface and plug it back in. (`0d8c` is C-Media's vendor id; Direwolf users may already have a rule like this.) On the headless host the same settings are `--ptt-method cm108`, with `--cm108-device` (the USB port the settings list, such as `1-1.4`, or a `/dev/hidrawN`) and `--ptt-gpio N` if the defaults don't fit, and `--rig-model 0` for no CAT. For example, a Xiegu G90 with a TOADs DI8 and the G90's CAT cable:
 
 ```
 data2g-host --mycall W1AW --input-device "USB Audio" --output-device "USB Audio" \
@@ -256,7 +270,7 @@ data2g-host --mycall W1AW --input-device "USB Audio" --output-device "USB Audio"
 
 Software-defined radios driven by ExpertSDR, Thetis, AetherSDR and similar programs can offer a TCI server. TCI carries audio, PTT and the dial frequency over one network connection, so no sound card or CAT setup is needed. Choose **TCI** as the radio interface and enter the server's address (the default is `localhost:50001`). The sample rate must be 8000, 24000 or 48000.
 
-On the headless host, a sound card or radio flag on the command line (`--input-device`, `--output-device`, `--audio-io`, `--rig-model`, `--rig-device`, `--ptt-method`, `--ptt-device`) turns TCI off even when the saved settings have it on.
+On the headless host, a sound card or radio flag on the command line (`--input-device`, `--output-device`, `--audio-io`, `--rig-model`, `--rig-device`, `--ptt-method`, `--ptt-device`, `--cm108-device`) turns TCI off even when the saved settings have it on.
 
 ### Setting up the radio itself
 
@@ -322,7 +336,7 @@ As an example, Pat's `varahf` section looks like this at the time of writing:
 
 ### Using different ports
 
-If something else on the computer already uses these ports (VARA itself, for example), change Data2G's under Settings, Station, **Ports**, or with `--command-port` and `--kiss-port`. Then enter the same numbers in the application. Remember that the data port follows the command port: command port 8500 means data on 8501.
+If something else on the computer already uses these ports (VARA itself, for example), change Data2G's under Settings, Computer, **Ports**, or with `--command-port` and `--kiss-port`. Then enter the same numbers in the application. Remember that the data port follows the command port: command port 8500 means data on 8501.
 
 RMS Trimode starts the modem itself: give it `data2g-gui.exe` as its Vara program. It passes its own address and command port (`TCPIP 127.0.0.1 8300`), which Data2G uses for that run in place of the saved ones.
 
@@ -330,7 +344,7 @@ RMS Trimode starts the modem itself: give it `data2g-gui.exe` as its Vara progra
 
 By default Data2G only accepts connections from the computer it runs on. To let an application on a laptop reach Data2G on the shack PC:
 
-1. On the Data2G machine, set **Listen address** (Settings, Station, Ports) to `0.0.0.0`, which means "any network interface". From the command line this is `--listen 0.0.0.0`. You can also enter one specific address of the machine to listen on that network only.
+1. On the Data2G machine, set **Listen address** (Settings, Computer, Ports) to `0.0.0.0`, which means "any network interface". From the command line this is `--listen 0.0.0.0`. You can also enter one specific address of the machine to listen on that network only.
 2. If the machine has a firewall, allow incoming TCP on 8300, 8301 and 8100.
 3. In the application, replace `127.0.0.1` with the Data2G machine's address, for example `192.168.1.40`.
 
@@ -455,7 +469,7 @@ Some licensing authorities require an identification that can be read without sp
 
 ## 7. A tour of the screen
 
-The GUI and the web UI show the same information, laid out a little differently. In the web UI everything below is on the **Monitor** tab.
+The GUI and the web UI show the same information, laid out a little differently. In the web UI everything below is on the **Modem** tab, except soundings, which have their own.
 
 ![The main window, with W1AW receiving a file from K2XYZ](user-guide-img/gui-main.png)
 
@@ -468,33 +482,33 @@ The waterfall shows received audio from 0 to 4 kHz, left to right, with time run
 - Signals you receive are drawn in blue through green and yellow to white as they get stronger.
 - Your own transmissions are drawn in a purple and pink palette, so you can tell the two sides of a contact apart at a glance.
 - A Data2G burst looks like a solid block: about 500 Hz wide around 1500 Hz for the narrow modes, and from about 350 to 2700 Hz for the widest. FSK modes show as a single tone hopping around inside its band.
-- Right-click the waterfall to change its speed (1, 2, 5 or 10 lines per second). Slower is easier on a small computer, and on a slow network link in the web UI.
+- Right-click the waterfall to change its speed (1, 2, 5 or 10 lines per second). Slower is easier on a small computer, and on a slow network link in the web UI. The same menu opens from the keyboard: Tab to the waterfall, then press the menu key or Shift+F10.
 
-**Level meter.** The thin bar on the right edge of the waterfall is the receive audio level. Green is fine. Amber means you are close to the top. Red means the input is clipping, and the word **CLIP** appears and stays until you click it. Clipping distorts everything you receive, so turn the receive level down (the radio's audio output, or the sound card's input gain) until it stops.
+**Level meter.** The thin bar on the right edge of the waterfall is the receive audio level. Green is fine. Amber means you are close to the top. Red means the input is clipping, and the word **CLIP** appears and stays until you click it, or choose **Clear CLIP** from the waterfall's menu. Clipping distorts everything you receive, so turn the receive level down (the radio's audio output, or the sound card's input gain) until it stops.
 
 ### Constellation
 
-The square plot beside the waterfall shows the last burst as the demodulator saw it. Each dot is one received symbol. On a clean signal the dots gather into tight clusters: 4 for QPSK, 16 for 16-QAM, and so on. As the signal gets worse the clusters smear and run together. It is a quick visual check on signal quality and on whether a signal is overdriven or distorted.
+The square plot beside the waterfall shows the last burst as the demodulator saw it. Each dot is one received symbol. On a clean signal the dots gather into tight clusters: 4 for QPSK, 16 for 16-QAM, and so on. As the signal gets worse the clusters smear and run together. On OFDM modes, once the burst is in, dim dots are symbols received on faded or noisy carriers: they scatter widely, but the decoder gives them little weight. Scattered bright dots point to something other than fading, such as distortion or a bad channel estimate. When only some of the codewords decoded ("Incomplete data" in the burst log), the symbols of the ones that failed are amber, and the caption counts those that decoded. It is a quick visual check on signal quality and on whether a signal is overdriven or distorted.
 
 ### Status lines
 
-- **Link**: what the connected-mode side is doing: `listening`, `connecting to W1AW`, `connected to W1AW (BW2300)`, or `disconnecting from W1AW`. The BW figure is the bandwidth limit agreed for the session.
+- **Link**: what the connected-mode side is doing: `Listening`, `Connecting to W1AW`, `Connected to W1AW (BW2300)`, `Disconnecting from W1AW`, or `Not listening` (no application has asked Data2G to answer calls). The BW figure is the bandwidth limit agreed for the session.
 - **Mode**: the submode of the session's most recent burst and its width.
 - **Received** and **Sent**: bytes delivered in each direction during this connection, and the current rate in bits per second.
 - **Audio**: counters of audio problems (overflows, dropped, backlog, late, underruns, decode dropped). They should all stay at zero. If any counts up, the line turns red: the computer is failing to keep up, or the sound device is misbehaving. See Troubleshooting.
 - **Dial**: the radio's frequency. Shown only when frequency polling is on, or when using TCI.
 
-### BUSY and PTT indicators
+### BUSY and TX indicators
 
-- **BUSY** lights amber while Data2G hears a signal on the frequency, including a Data2G transmission whose start it missed. Data2G holds back new calls and broadcasts while it is lit, so that it doesn't transmit over someone. Connected applications see it too, and many refuse to start a call while the channel is busy.
-- **PTT** lights red while Data2G is transmitting.
+- **BUSY** lights amber while Data2G hears a signal on the frequency, including a Data2G transmission whose start it missed. It can also stay lit for up to two minutes with nothing audible: a newer version's transmission that this version can't decode has asked for the frequency until then. Data2G holds back new calls and broadcasts while it is lit, so that it doesn't transmit over someone. Connected applications see it too, and many refuse to start a call while the channel is busy.
+- **TX** lights red while Data2G is transmitting, whether Data2G or the radio's VOX or the application keys the radio.
 
 ### Buttons
 
 - **Abort** drops the current session immediately, with no disconnect handshake. The application is told the link is gone. The other station finds out when it stops hearing you.
-- **Monitor** (a checkbox; **Monitor packets** in the web UI) turns packet monitoring on or off.
-- **Monitor...** opens the monitor window. In the web UI the monitor is the **Packets** panel.
-- **Settings...** opens the settings dialog. In the web UI it is the **Settings** tab.
+- **Monitor packets** turns packet monitoring on or off.
+- **Monitor…** opens the monitor window. In the web UI the monitor is the **Monitor** panel.
+- **Settings…** opens the settings dialog. In the web UI it is the **Settings** tab.
 
 ### Burst log
 
@@ -509,12 +523,12 @@ The table at the bottom lists every burst Data2G detects, newest first, whether 
 
 | Result | Meaning |
 |---|---|
-| ok | Every codeword decoded. |
-| incomplete data (5/8) | Some codewords decoded, here 5 of 8. In a session the missing ones are resent and combined with what was received. |
-| undecoded | The burst was received, but nothing in it could be read. Either it was too damaged, or it belongs to someone else's session. |
-| lost | The start of a burst was detected, but the rest couldn't be received. |
+| OK | Every codeword decoded. |
+| Incomplete data (5/8) | Some codewords decoded, here 5 of 8. In a session the missing ones are resent and combined with what was received. |
+| Undecoded | The burst was received, but nothing in it could be read. Either it was too damaged, or it belongs to someone else's session. |
+| Lost | The start of a burst was detected, but the rest couldn't be received. |
 
-A scattering of "incomplete" results in a session is normal and healthy. It means the gear shifter is running close to the limit of what the channel can carry, which is where the best throughput is. Rows of "undecoded" while you are just listening are usually other people's contacts.
+A scattering of "Incomplete data" results in a session is normal and healthy. It means the gear shifter is running close to the limit of what the channel can carry, which is where the best throughput is. Rows of "Undecoded" while you are just listening are usually other people's contacts.
 
 ### Monitor
 
@@ -530,35 +544,43 @@ Remember that connected sessions aren't private. Anyone running Data2G can read 
 
 ### Status bar
 
-The bottom line of the GUI window (the top bar in the web UI) shows your callsign, the ports Data2G is listening on, and the audio devices in use. If the modem couldn't start, it says "stopped" and why. The web UI also shows a red badge when the browser has lost contact with `data2g-web`.
+The bottom line of the GUI window (the top bar in the web UI) shows your callsign, the ports Data2G is listening on, and the audio devices in use (with TCI, the TCI server instead). If the modem couldn't start, it says "stopped" and why. The web UI also shows a red badge when the browser has lost contact with `data2g-web`.
 
 ## 8. Settings reference
 
-The same settings appear in the GUI's settings dialog (tabs **Station** and **Rig**) and the web UI's **Settings** tab. Each has a matching command-line flag, listed by `data2g-host --help`. Radio settings are covered in section 4.
+The same settings appear in the GUI's settings dialog (tabs **Station**, **Radio** and **Computer**) and the web UI's **Settings** tab. Each has a matching command-line flag, listed by `data2g-host --help`. In the GUI, Station and Session below are on the **Station** tab; Decoding, Main window, Ports, Recording and Web UI password are on the **Computer** tab. Radio settings are covered in section 4.
 
 ![The Station tab of the settings dialog](user-guide-img/gui-settings-station.png)
 
-Some changes restart the modem, which drops any session in progress and disconnects applications. A red warning appears beside the OK or Save button when the changes you have made will do that. Callsign, output volume, PTT delays, build ahead, decoder effort, noise rule, nods, dropping fronts, CW ID, live constellation, mid-burst BUSY and recording all apply without a restart.
+Some changes restart the modem, which drops any session in progress and disconnects applications. A red warning appears beside the OK or Save button when the changes you have made will do that. Callsign, transmit level, PTT delays, build ahead, decoder effort, noise rule, nods, dropping fronts, CW ID, live constellation, mid-burst BUSY and recording all apply without a restart.
 
-The web UI's Settings tab has the same fields on one page:
+The web UI's Settings tab has the same fields on one page, under the same three headings: Station, Radio and Computer.
 
 ![The web UI's Settings tab](user-guide-img/web-settings.png)
 
 ### Station
 
 - **Callsign**: your station's callsign.
-- **Decode on a worker thread**: leave on. It lets Data2G keep listening for new signals while it decodes a long burst.
-- **Live constellation**: fills in the constellation plot while a burst is still arriving, at a small cost in CPU. Turn it off on a slow machine.
 - **Mid-burst BUSY**: detects ongoing Data2G transmissions whose start was missed, lights BUSY and holds KISS broadcasts. Leave on; turn it off if passband interference keeps BUSY stuck on.<!-- FM, unhide when it ships: It is off by default on FM, where it hasn't been tested yet. -->
-- **Decoder effort**: how hard the error-correction decoder works on each burst before giving up. Higher values recover slightly more in deep fades and take longer on bursts that fail anyway. The default is 25. On a slow machine such as a Raspberry Pi 4, try 15 or 20.
+- **TX audio path**: used only by the FM build of Data2G. HF ignores it.
 - **CW ID**: adds a Morse ID (`DE` and your callsign, on 1500 Hz) to the normal ID bursts, or sends it in their place. The box beside it sets the speed, from 15 to 40 words per minute.
 
-### Link
+### Session
 
 - **Noise rule**: how cautious the gear shifter is about using parts of the passband where your receiver has recently heard interference. At 1.00, the default, a mode whose band has been noisy is treated as if the signal were weaker there. Slide it to 0 to turn the rule off. Most stations should leave it alone.
 - **Nods**: on the slowest modes, lets a station answer with a nod, a very short reply, in place of a full acknowledgment burst (section 6). Leave it on. Turn it off if the log shows nods repeatedly going unheard, which unsteady audio timing at either station can cause. Turning it off at either station stops nods in both directions. A change takes effect at the next session.
 - **Drop fronts in sessions**: every HF burst starts with a short tone sequence, its front, so that a listening station can spot it cheaply. Once a session is up, this setting lets the other station send its OFDM bursts without the front, saving 0.32 s a burst. Your station then searches every band during the session, which costs more CPU. Leave it on; turn it off on a slow computer such as a Raspberry Pi if decodes run late during sessions. It has no effect on FM. A change takes effect at the next session.
 - **Constant-envelope TX only (QDX / QMX DIGI)** (`--tx-const-env`): restricts your station's transmissions to constant-envelope FSK/CPM modes, for Class-E or direct-synthesis transceivers such as the QDX or a QMX in DIGI mode. Your station still receives OFDM from linear-rig peers, and tells the other station at connect time to recommend only FSK/CPM modes to you. HF only. A change takes effect at the next session.
+
+### Decoding
+
+- **Decode on a worker thread**: leave on. It lets Data2G keep listening for new signals while it decodes a long burst.
+- **Decoder effort**: how hard the error-correction decoder works on each burst before giving up. Higher values recover slightly more in deep fades and take longer on bursts that fail anyway. The default is 25. On a slow machine such as a Raspberry Pi 4, try 15 or 20.
+
+### Main window
+
+- **Live constellation**: fills in the constellation plot while a burst is still arriving, at a small cost in CPU. Turn it off on a slow machine.
+- **Screen reader announcements**: what a screen reader is told as it happens. The web UI keeps this choice in each browser, and uses it at once. **Session and errors**, the default, announces changes of the Link state and the modem stopping. **Session, errors, BUSY and TX** adds the BUSY and TX lamps going on and off, which happens every turn. **Off** announces nothing. Whatever you choose, the BUSY and TX lamps report their state ("TX: on") when your screen reader reads them.
 
 ### Ports
 
@@ -582,7 +604,7 @@ A few options have no place in the dialogs. The ones an operator might want:
 |---|---|
 | `--kiss-bw 500` | Limits KISS and broadcast transmissions to 500 Hz modes. The default is 2400. |
 | `--broadcast-mode MODE` | The submode for broadcast packets when the application doesn't choose one. The default is `qpsk-r1/5`, or `n10-qpsk-r1/5` with `--kiss-bw 500`. |
-| `--kiss-busy-limit S` | A broadcast held back by a busy channel is sent anyway after this many seconds. The default is 60. |
+| `--kiss-busy-limit S` | A broadcast held back by a busy channel is sent anyway after this many seconds. The default is 60. It doesn't cut short a wait that a newer version's transmission asked for, which lasts two minutes at most. |
 | `--dd-budget S` | Time allowed per burst for an extra decoding pass that tracks fast fading. The default is 1 second. In a session it also stops when your reply is due. 0 turns it off. |
 | `--threads N` | CPU threads used for decoding. The default is every core up to 4, 4 threads for 5 to 8 cores, and half the cores above 8. |
 | `--log-level DEBUG` | A much more detailed log. |
@@ -594,10 +616,10 @@ Data2G's protocol is open, and any station can follow the traffic it hears. This
 
 There are two ways to monitor.
 
-- **On a working station**, tick **Monitor** in the GUI or **Monitor packets** in the web UI (section 7). Your station carries on as normal, and the monitor shows both sides of your own sessions as well as everyone else's.
+- **On a working station**, tick **Monitor packets** (section 7). Your station carries on as normal, and the monitor shows both sides of your own sessions as well as everyone else's.
 - **On a receive-only setup**, run `data2g-monitor`. It has no transmitter, no rig control and no network ports. It listens to a sound card and prints what it decodes. It is the safe choice for a spare receiver or an SDR.
 
-You can also make the full GUI receive-only by unticking **Use rig control**. It then can't key a radio, and you keep the waterfall and burst log.
+You can also make the full GUI receive-only by setting both **Radio** and **Keyed by** to None. It then can't key a radio, and you keep the waterfall and burst log.
 
 ### data2g-monitor
 
@@ -651,7 +673,11 @@ The first line of each entry is the time, the submode, the number of codewords, 
 | `DISC`, `DISC_ACK` | The session is closing. |
 | `ID call` | A station identifying. |
 | `CQ call` | A station calling CQ. |
+| `HAND CALL call` | A station opening a show of hands (a net check-in): the round's tag, how many channels to answer on, and how soon. |
+| `HAND channel n` | One station's reply in a show of hands. The 16 hex digits are its contents, whose meaning belongs to the net application. |
+| `no Hands heard` | A show of hands got no reply that could be read here. |
 | `BCAST "group"` | Broadcast packets, with the group they were sent to and how many arrived. |
+| `BCAST "group": a newer format, not read` | Broadcast packets for that group from a newer version of Data2G than this one. This version can tell who they are for, but not read them. |
 | `unidentified` | Nothing in the burst could be checked. Either none of it decoded, or it belongs to a session whose start the monitor didn't hear. |
 | `header only: burst lost` | The start of a burst was detected and the rest was not received. |
 
@@ -667,6 +693,12 @@ A `data:` line lists the data codewords in the burst by number, each followed by
 
 Lines ending in `stream, 76 B:` show the session's data, reassembled in order, followed by the data itself. In text view, bytes that aren't printable are shown in angle brackets, such as `<0D><0A>` for the end of a line.
 
+A station that changes mode before its last data was acknowledged sends that data again, cut to fit the new mode. The monitor says `re-sliced from seq 5` and labels the repeated part `stream, resent`. The GUI and the web UI also show it in a darker grey, so the new data stands out. A receiver that missed the first copy needs the repeat. Applications never see the data twice.
+
+`framing lost` means the monitor missed part of the stream, or joined late. The data after that includes the bytes that mark where each piece starts, until the monitor finds its place again.
+
+After a `HAND CALL`, the monitor reads the replies too, about 11 seconds of them, and shows them as one `hand` entry. A station that sends its own reply can't hear the others, so it shows only its own. If a net's application opens the round with an ordinary data burst instead of a `HAND CALL`, only stations whose application is listening for the replies show them.
+
 The monitor learns who is in a session by hearing its CONNECT or an ID. If you tune in halfway through, callsigns show as `?` until one of the stations identifies, and data you didn't hear the start of may not be readable.
 
 ### Checking the sound path
@@ -678,6 +710,21 @@ data2g-audio-check --loop --in USB --out USB
 ```
 
 This needs the output wired back to the input, for example with a loopback cable. It reports how cleanly the tone came back and whether any audio was lost on the way. Use it when you suspect the sound device of causing the audio counters to climb.
+
+### Sending a sounding
+
+A sounding sends every mode of the bands you choose, usually twice each, with your callsign in CW at each end. Another station, or a web receiver, records it. The recording then shows which modes got through on that path, and how well. HF only for now.
+
+1. Arrange for someone to record your signal, or start a recording on a web receiver such as a KiwiSDR.
+2. Open **Sounding…** in the GUI's **File** menu, or the **Sounding** tab of the web UI.
+3. Choose the bands. **Narrow** is the modes up to 500 Hz wide, about 6 minutes. **Wide** is the wider ones, about 4 minutes. **All** is both, about 10 minutes. Change **Repeats** to send each mode more or fewer times than 2. The exact duration is shown below.
+4. Find a clear frequency and click **Send**. The button becomes **Cancel**, which stops the transmission at once.
+
+The radio stays keyed the whole time, unless you turn on **Unkey between bursts**, which lets it drop to receive for a moment after each one. Use that if the radio has a time-out timer or won't stay keyed for long. It adds no time. It does need short PTT delays: Data2G says so if yours are too long. Either way the radio works hard, so check its duty cycle rating and reduce power if in doubt. Closing the dialog or the browser doesn't stop a sounding.
+
+Data2G won't start a sounding while BUSY is lit, during a session, or without a callsign. It says why, and doesn't try again by itself. Applications have to wait until a sounding is over.
+
+Analyzing the recording takes a script from the Data2G source code. [docs/sounding.md](https://github.com/arodland/Data2G/blob/master/docs/sounding.md) explains how.
 
 ## 10. Raspberry Pi
 
@@ -701,7 +748,7 @@ Listening is not the problem. On a Pi 4, searching for signals takes about half 
 For a Pi with no screen, run the web UI and do everything else from a browser:
 
 ```
-./data2g-1.0.0-beta1-linux-aarch64.AppImage web --web-listen 0.0.0.0
+./data2g-1.0.0-beta4-linux-aarch64.AppImage web --web-listen 0.0.0.0
 ```
 
 The first run asks for a password. Then open `http://<the Pi's address>:8400/` from another computer and set up the radio on the Settings tab. Once it is configured you can keep using the web UI, or switch to `host` for the lowest overhead.
@@ -735,6 +782,10 @@ The status bar (or the host's log) gives the reason.
 
 A radio that can't be reached doesn't stop the modem. Data2G runs, receives, and logs the rig error, but can't key. See "The radio doesn't key" below.
 
+### "Audio input stopped, reopening" (or output)
+
+The sound device went away while Data2G was running: unplugged, reset by its driver, or the computer's sound system restarted. Data2G keeps trying to open the same device and picks up where it left off when it comes back. Meanwhile it hears nothing, and doesn't transmit if the output is gone. If it happens when you transmit, RF is probably getting into the USB cable: try ferrites, a shorter cable or less power.
+
 ### The waterfall is black, or the level meter doesn't move
 
 - The wrong input device is selected. Pick the radio's sound device.
@@ -749,7 +800,8 @@ The receive audio is too hot. Lower the radio's data output level or the sound c
 
 - Use **Test CAT** first. If it fails, the model, serial port or baud rate is wrong, or another program has the serial port open. Only one program can use a serial port at a time.
 - If Test CAT works but **Test PTT** doesn't key, the PTT method is wrong for your setup. Try CAT, then RTS or DTR.
-- With **CM108 GPIO**, "IO error" when the rig opens means the `/dev/hidrawN` device can't be written: add the udev rule in section 4. "No CM108 sound interface found" means the interface isn't plugged in, or its chip isn't one Hamlib knows. With more than one CM108 plugged in, Data2G names them all and asks you to choose one as the **Port**.
+- With **CM108** on Linux, "IO error" when the rig opens means the `/dev/hidrawN` device can't be written: add the udev rule in section 4. On macOS, "not permitted" means the system refused access to the interface: check **Privacy & Security** in System Settings for a request from Data2G. "Not plugged in" names the USB port Data2G remembered: plug the interface back into that socket, or choose it again under **Interface**. "No CM108 sound interface found" means the interface isn't plugged in, or its chip isn't one Hamlib knows. With more than one CM108 plugged in, Data2G names them all and asks you to choose one.
+- With **DTR** or **RTS** on a port of its own, "could not set DTR" (or RTS) means the port has no control lines, such as a Bluetooth or virtual port.
 - On Linux, "permission denied" on the serial port means your user isn't in the `dialout` group (section 2).
 - If the rig is still set to **Hamlib NET rigctl**, the default, Data2G expects `rigctld` to be running. Choose your actual radio instead.
 - Rig errors are written to the log as lines starting `rig:`. Run Data2G from a terminal to see them. Ticking **Hamlib's trace in the log** adds the full conversation with the radio.
@@ -757,7 +809,7 @@ The receive audio is too hot. Lower the radio's data output level or the sound c
 ### The radio keys but puts out little or no power
 
 - The wrong output device is selected, and the audio is going to your speakers.
-- The transmit audio level is too low. Raise the radio's data input gain, the sound card's output level, or Data2G's **Output volume**.
+- The transmit audio level is too low. Raise the radio's data input gain, the sound card's output level, or Data2G's **Transmit level**.
 - On a radio with separate microphone and data inputs, **Transmit audio** is selecting the wrong one.
 
 ### Applications can't connect to Data2G
@@ -835,6 +887,7 @@ A good report includes:
 | Constellation | The pattern of points a modulation uses, and the plot of received symbols against it. |
 | CW ID | Station identification sent in Morse code. |
 | FEC | Forward error correction. Extra bits sent with the data that let the receiver repair errors without asking for a resend. |
+| Front | The short tone sequence at the start of a burst that lets a listening station spot it cheaply. Sessions can drop it (Settings, Session). |
 | FSK | Frequency-shift keying. One tone at a time, chosen from a set. Data2G's most robust modes. |
 | Gear shifter | The part of Data2G that chooses the submode for each burst from measured conditions. |
 | Half duplex | Stations take turns transmitting. Neither can hear while it sends. |
@@ -851,6 +904,7 @@ A good report includes:
 | rigctld | Hamlib's network daemon. It lets several programs share control of one radio. |
 | Session | One connected-mode contact, from connect to disconnect. |
 | SNR | Signal-to-noise ratio, in decibels. Data2G reports peak signal power against the noise in 2500 Hz. |
+| Sounding | A long sequence of bursts in many modes, recorded by another station to see which get through. |
 | Submode | One of Data2G's 50 combinations of width, modulation and code rate. Usually just "mode". |
 | TCI | A network protocol offered by some SDR software that carries audio, PTT and frequency over one connection. |
 | TNC | Terminal node controller. The traditional name for a packet radio modem. |

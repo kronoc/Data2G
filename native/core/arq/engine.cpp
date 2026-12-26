@@ -14,9 +14,11 @@
 #include <utility>
 
 #include "arq/ping.hpp"
+#include "arq/sounding.hpp"
 #include "codes/codes.hpp"
 #include "front/front.hpp"
 #include "hand/hand.hpp"
+#include "hand/handcall.hpp"
 
 namespace data2g::arq {
 
@@ -46,7 +48,7 @@ Heard heard_of(receiver::Rx&& rx) {
 std::vector<std::string_view> all_grids() {
     std::vector<std::string_view> out;
     if (config::PROFILE == "fm") return out;  // FM has no CPM modes (plan Q2): no CPM lock search either
-    for (const auto* g : cpm::grids()) out.push_back(g->name);  // DATA2G_CPM_ONAIR's wide grids too
+    for (const auto* g : cpm::grids()) out.push_back(g->name);
     return out;
 }
 
@@ -351,6 +353,7 @@ Engine::Engine(std::string call, EngineConfig cfg, EngineHooks hooks)
       ptt_delay_(static_cast<std::int64_t>(cfg_.ptt_delay_s * config::FS)),
       tx_prebuffer_(cfg_.tx_prebuffer_s) {
     if (!cfg_.record_dir.empty()) rec_.emplace(cfg_.record_dir, call_, cfg_.record_async);
+    receiver_.calls = front::enabled();  // (FM has no fronts, so no Hand calls)
     receiver_.sense = true;  // data2g_on_air: BUSY (channel_busy) and the KISS hold (kiss_burst)
     hand::slot_ms();  // a bad DATA2G_HAND_SLOT_MS throws here, not in a round
     // CPM bursts decode as they arrive (cpm::Stream): refine, then each data slot's pass. The same results as
@@ -380,6 +383,7 @@ bool Engine::idle() const {
 }
 
 void Engine::new_session() {
+    if (tx_) tx_kiss_ = true;  // the old session's burst (its DISC_ACK): its end starts no reply timer of the new one's
     std::shared_ptr<Policy> policy;
     if (hooks_.policy) {
         policy = hooks_.policy();
@@ -453,6 +457,14 @@ void Engine::set_record_dir(const std::string& dir) {
 }
 
 void Engine::abort() {
+    // one that had a link still answers its peer's DISC for LINK_LOST_S, by when the peer has given up
+    // anyway (aborted_disc, engine.py abort)
+    aborted_.reset();
+    if (session_->station) {
+        session_->abort();
+        aborted_ = session_;
+        aborted_until_ = now() + session_->tune.link_lost_s;
+    }
     abort_pending_ = true;
     tx_.reset();
     tx_kiss_ = false;  // a Hand or KISS burst cut short: the next burst's end is the session's
@@ -508,6 +520,40 @@ void Engine::send_ping(const std::string& to, int cap) {
     pack_call(to);  // throws now, not at send
     ping_sent_.insert(to);
     extra_.push_back(ping_burst(to, std::nullopt));
+}
+
+bool Engine::sounding() const { return tx_ && tx_->burst->submode == sounding::NAME; }
+
+void Engine::send_sounding(const std::string& call, std::string_view set, int rounds, bool unkey) {
+    if (sounding()) return;
+    if (tx_ || hand_tx_) throw std::runtime_error("the modem is transmitting");
+    if (!idle()) throw std::runtime_error("a session is under way");
+    // what process() holds a CQ or a KISS burst for
+    const double t = now();
+    if (busy_now_ || channel_busy_now_ || id_pending_ || t < std::max({hold_, cw_until_, hand_hold_, call_hold_, peer_id_hold_}))
+        throw std::runtime_error("the frequency is in use");
+    auto audio = sounding::audio(call, set, rounds, static_cast<std::size_t>(ptt_delay_));
+    static const TxBurstPtr marker = std::make_shared<const TxBurst>(TxBurst{.submode = sounding::NAME});
+    const std::size_t len = audio->size();
+    log_write(LOG, INFO, format("TX sounding (%s x%d%s), %.0f s", std::string(set).c_str(), rounds, unkey ? ", unkeying between bursts" : "", static_cast<double>(len) / config::FS));
+    tx_ = Tx{marker, std::move(audio), 0};
+    if (unkey)  // the audio is the PTT delay late in the buffer: keyed where each sound was, silent until where it is
+        for (const auto& [first, last] : sounding::sounds(call, set, rounds))
+            tx_->keyed.emplace_back(first, last + static_cast<std::size_t>(ptt_delay_));
+    tx_kiss_ = true;  // nobody's session: no reply timer
+    cw_plan({marker}, {len - static_cast<std::size_t>(ptt_delay_)}, t);  // cut short, it is owed an ID as any burst is
+    if (rec_)
+        rec_->event("sounding_tx", {{"t", json_num(rec_->t(t))}, {"set", json_str(set)}, {"rounds", std::to_string(rounds)}, {"seconds", json_num(static_cast<double>(len) / config::FS)}});
+}
+
+void Engine::cancel_sounding() {
+    if (!sounding()) return;
+    log_write(LOG, INFO, "TX sounding: cancelled");
+    abort_pending_ = true;
+    tx_.reset();
+    tx_kiss_ = false;
+    transmitting_ = false;
+    request_reset();
 }
 
 // A ping (or, with report, a reply): its identity burst at the top modes' level, the probe behind it.
@@ -602,6 +648,13 @@ void Engine::id_check(double t) {
     }
 }
 
+// An earlier session's ID is owed and my new session has a burst to send, which waits for it: whether the
+// ID goes now, guard or not (engine.py _id_first).
+bool Engine::id_first(double t) {
+    const auto due = session_->next_event();
+    return due && t >= *due && (session_->state != SessionState::CONNECTING || t >= hold_ + ID_WAIT_S);
+}
+
 // Session s's ID as cw_id has it: an ID frame, a CW ID, or both (ahead of a turn: the CW first).
 std::vector<TxBurstPtr> Engine::ids(const Session& s, bool ahead) const {
     std::vector<TxBurstPtr> out;
@@ -620,11 +673,17 @@ TxBurstPtr Engine::cw_burst(const std::string& call) const {
 }
 
 // A session's burst -> (the bursts to send back to back, the session's among them): an ID first when one
-// is due, or the pending last ID after a closed session's final burst (its DISC_ACK). A nod behind an ID
-// would miss its slot (engine.py _with_id): it goes as the control it stands for.
+// is due, or the pending last ID after a closed session's final burst (its DISC_ACK; a CONNECT_NAK goes after
+// it). A nod behind an ID would miss its slot (engine.py _with_id): it goes as the control it stands for.
 std::pair<std::vector<TxBurstPtr>, TxBurstPtr> Engine::with_id(TxBurstPtr burst, double t) {
     if (session_->state == SessionState::CLOSED && id_pending_) {
         id_pending_.reset();
+        if (burst == session_->nak) {  // not listening since: a refusal goes after the ID, as any answer
+            auto out = ids(*session_, true);
+            out.push_back(burst);
+            return {out, burst};
+        }
+        closing_ = burst;
         auto out = ids(*session_, false);
         out.insert(out.begin(), burst);
         return {out, burst};
@@ -678,6 +737,7 @@ void Engine::cw_hold(double t) {
     if (!cw_heard_) log_write(LOG, INFO, "CW ID heard: holding");
     session_->on_cw(t);
     cw_until_ = t + ID_GUARD_S;
+    if (t < peer_id_hold_) peer_id_hold_ = std::max(peer_id_hold_, t + PEER_ID_TAIL_S);  // the peer's last ID: past its word gaps
     if (id_pending_) id_pending_t_ = std::max(id_pending_t_, cw_until_);
 }
 
@@ -712,7 +772,7 @@ void Engine::apply_reset() {
     }
     if (e && e->gen == gen_) receiver_expect(e->grids, e->lo, e->hi, e->cfo);
     busy_now_ = receiver_busy();
-    channel_busy_now_ = receiver_channel_busy();
+    channel_busy_now_ = receiver_channel_busy() || stated_hold();
 }
 
 void Engine::expect_reply() {
@@ -733,12 +793,23 @@ void Engine::expect_reply() {
                           static_cast<std::int64_t>(std::nearbyint(w->second * config::FS)), *slot_.cfo};
 }
 
+// Take what heads of a mode or version we don't know ask for: BUSY and the KISS hold, nothing of a session's.
+void Engine::hear_unknown() {
+    for (const auto& u : receiver_take_unknown()) {
+        hold_to_ = std::max(hold_to_, stepped_ + u.left);
+        log_write(LOG, INFO, format("RX %shead of a mode we don't know (mode %d, version %d): %s", u.narrow ? "200 Hz " : "",
+                                    u.header.mode, u.header.version,
+                                    u.left ? format("BUSY for %.1f s", static_cast<double>(u.left) / config::FS).c_str() : "no hold"));
+    }
+}
+
 void Engine::request_reset() {
     ++want_gen_;
     if (!cfg_.worker) apply_reset();  // one thread: at once, as Python does
 }
 
 Engine::Out Engine::step(std::span<const double> x) {
+    stepped_ += static_cast<std::int64_t>(x.size());
     if (cfg_.worker && static_cast<double>(queued_.load()) >= cfg_.max_backlog_s * config::FS) {
         // the worker fell behind: drop rather than queue without limit
         if (!gap_) apply_reset();  // nothing is fed across the hole: the receiver resyncs after it
@@ -789,11 +860,13 @@ Engine::Out Engine::step(std::span<const double> x) {
         preview_dropped();
         receiver_.drop();
     }
+    if (!transmitting_) hear_unknown();
+    b.stated = stated_hold();
     b.rx_end = receiver_.stream_end();
     b.busy = receiver_busy();
     b.on_air = receiver_data2g_on_air();
     busy_now_ = b.busy;
-    channel_busy_now_ = (!transmitting_ && receiver_channel_busy()) || b.cw;
+    channel_busy_now_ = (!transmitting_ && (receiver_channel_busy() || b.stated)) || b.cw;
     if (!cfg_.worker) {
         run_posted();
         Done d = process_safe(b);
@@ -892,7 +965,9 @@ Engine::Done Engine::process(Block& b) {
         if (fresh) hear(b.items, t);
         if (!probes_.empty()) probe_check(t);
         hand_collect(b.x);
-        const bool cw = fresh && b.cw && !(hand_hold_ > 0.0 && t < hand_hold_ + HAND_CW_TAIL_S);  // Hands, not an ID
+        call_window_check(n_ + k);
+        const double hand_hold = std::max(hand_hold_, call_hold_);
+        const bool cw = fresh && b.cw && !(hand_hold > 0.0 && t < hand_hold + HAND_CW_TAIL_S);  // Hands, not an ID
         if (cw) cw_hold(t);
         cw_heard_ = cw;
         id_check(t);
@@ -902,29 +977,55 @@ Engine::Done Engine::process(Block& b) {
         if (busy && id_pending_) id_pending_t_ = std::max(id_pending_t_, t + ID_GUARD_S);
         std::vector<TxBurstPtr> bursts;
         TxBurstPtr main;
-        const bool held = t < hold_ && session_->state != SessionState::CLOSED;  // a closed session's DISC_ACK goes
+        // my own call (an answer, and a closed session's DISC_ACK, go)
+        const bool held = (t < hold_ || t < peer_id_hold_) && session_->state == SessionState::CONNECTING;
         // for anything outside a session; a waiting Hand holds them all, so none runs into its slot
         // (ponytail: up to HAND_ARM_EXPIRE_S of hold; from the slot minus the longest burst if that bites)
-        const bool hand_free = t >= hand_hold_ && !hand_tx_;
-        const bool free = t >= hold_ && t >= cw_until_ && hand_free;
+        const bool hand_free = t >= hand_hold && !hand_tx_;
+        if (t < call_hold_) kiss_deferred_ = true;  // every station that heard the call holds to the same moment: p-persistent after it
+        bool free = t >= hold_ && t >= cw_until_ && hand_free && t >= peer_id_hold_ && !id_pending_;
         if (!busy && !held) {  // a burst still arriving holds any reply (half duplex)
-            carrier_hold(t);
-            auto burst = session_->poll(t);
-            missed_energy();
-            id_check(t);
+            // an ID owed for an earlier session ends that one's transmissions: nothing of a new session goes first
+            const bool owed = id_pending_ && id_pending_ != session_;
+            TxBurstPtr burst;
+            if (!owed) {
+                carrier_hold(t);
+                burst = session_->poll(t);
+                missed_energy();
+                id_check(t);
+                free = free && !id_pending_;  // poll closed the session: its ID goes first
+            }
+            TxBurstPtr ack;
             if (burst) {
                 std::tie(bursts, main) = with_id(burst, t);
-            } else if (id_pending_ && t >= id_pending_t_ && hand_free) {
+            } else if (aborted_ && (ack = aborted_->poll(t))) {
+                // an aborted session's DISC_ACK, its ID after it
+                bursts = {ack};
+                for (auto& id : ids(*aborted_, false)) bursts.push_back(std::move(id));
+                main = ack;
+                tx_kiss_ = true;  // not the current session's: no reply timer
+            } else if (id_pending_ && ((t >= id_pending_t_ && hand_free) || (owed && id_first(t)))) {
                 bursts = ids(*id_pending_, false);
                 id_pending_.reset();
+                tx_kiss_ = true;  // not the current session's: no reply timer
             } else if (!extra_.empty() && free) {
                 main = extra_.front();
                 extra_.pop_front();
                 bursts = cw_ahead({main}, t);
             }
         }
-        if (bursts.empty() && cfg_.kiss && free && (idle() || session_->idle_connected())) {  // KISS between ARQ sessions, or while one is idle
-            if (auto kb = kiss_burst(k, busy || (fresh && b.on_air)); !kb.empty()) {
+        const TxBurstPtr call = hand_listen_ && !hand_listen_->open ? hand_listen_->call : nullptr;
+        if (bursts.empty() && (call || cfg_.kiss) && free && (idle() || session_->idle_connected())) {  // KISS between ARQ sessions, or while one is idle
+            const bool taken = busy || (fresh && b.on_air);
+            std::vector<TxBurstPtr> kb;
+            if (!call) {
+                kb = kiss_burst(k, taken, b.stated);
+            } else if (clear(k, taken, b.stated)) {  // HAND CALL, ahead of the KISS queue
+                log_write(LOG, INFO, format("TX hand call (%s)", call->call_form.c_str()));
+                hand_event("HAND CALLED");
+                kb = {call};
+            }
+            if (!kb.empty()) {
                 main = kb.back();
                 bursts = cw_ahead(kb, t);
             }
@@ -938,13 +1039,14 @@ Engine::Done Engine::process(Block& b) {
             HandTx ht = std::move(*hand_tx_);
             hand_tx_.reset();
             if (n_ <= ht.first + static_cast<std::int64_t>(hand::LATE_S * config::FS)) {
-                static const TxBurstPtr marker = std::make_shared<const TxBurst>(TxBurst{.submode = "hand"});
                 log_write(LOG, INFO, format("TX hand %d", ht.channel));
                 const std::size_t len = ht.audio.size();
-                tx_ = Tx{marker, std::make_shared<TxBuffer>(std::move(ht.audio)), 0};
+                tx_ = Tx{ht.burst, std::make_shared<TxBuffer>(std::move(ht.audio)), 0};
                 tx_kiss_ = true;  // nobody's session: no reply timer
-                cw_plan({marker}, {len - static_cast<std::size_t>(ptt_delay_)}, t);  // a Hand is covered by CW planning like any other transmission; start_tx's length convention: the PTT delay prefix apart
+                cw_plan({ht.burst}, {len - static_cast<std::size_t>(ptt_delay_)}, t);  // a Hand is covered by CW planning like any other transmission; start_tx's length convention: the PTT delay prefix apart
                 hand_event("HAND SENT " + std::to_string(ht.channel));
+                if (on_send_) on_send_(ht.burst);
+                call_window_.reset();  // answered: the others' Hands went unheard under mine
                 if (rec_)
                     rec_->event("hand_tx", {{"t", json_num(rec_->t(now()))}, {"channel", std::to_string(ht.channel)}, {"seconds", json_num(static_cast<double>(len) / config::FS)}});
             } else {
@@ -955,8 +1057,15 @@ Engine::Done Engine::process(Block& b) {
     }
     if (tx_) {
         const TxBuffer& a = *tx_->audio;
-        if (tx_->pos == 0) d.out.tx_burst = tx_->audio;
         const auto n = std::min<std::size_t>(static_cast<std::size_t>(k), a.size() - tx_->pos);
+        if (tx_->keyed.empty()) {
+            if (tx_->pos == 0) d.out.tx_burst = tx_->audio;
+        } else if (tx_->keyed.front().first < tx_->pos + n) {  // from this block's start: the engine's clock is kept
+            d.out.tx_burst = tx_->audio;
+            d.out.tx_from = tx_->pos;
+            d.out.tx_to = tx_->keyed.front().second;
+            tx_->keyed.pop_front();
+        }
         if (a.ready() < tx_->pos + n) {  // the build fell behind the air: wait for it (the burst's own audio)
             ++tx_build_waits_;
             log_write(LOG, WARNING, format("tx build behind playback at %.2f s of %.2f s", static_cast<double>(tx_->pos) / config::FS,
@@ -970,13 +1079,17 @@ Engine::Done Engine::process(Block& b) {
         if (tx_->pos >= a.size()) {
             const TxBurstPtr sent = tx_->burst;
             tx_.reset();
+            if (sent->submode == sounding::NAME) {  // it ended with a CW ID, for all before it too
+                cw_last_ = now();
+                cw_at_.reset();
+            }
             noise_.mark(now(), now() + static_cast<double>(n) / config::FS + receiver::NoiseProfile::RECOVER_S);
             auto acked = cfg_.kiss ? cfg_.kiss->on_sent(sent) : std::vector<std::pair<int, std::int64_t>>{};  // a broadcast burst's frames are acked
             acked.insert(acked.end(), test_acks.begin(), test_acks.end());
             test_acks.clear();
-            if (hand_listen_ && !hand_listen_->open && std::any_of(acked.begin(), acked.end(), [&](const auto& pa) {
-                    return ack_tag(pa.second) == hand_listen_->ack; })) {
-                // the burst carrying the listen's named frame ended: its Hand window opens
+            if (hand_listen_ && !hand_listen_->open && (sent == hand_listen_->call ||
+                    std::any_of(acked.begin(), acked.end(), [&](const auto& pa) { return ack_tag(pa.second) == hand_listen_->ack; }))) {
+                // the burst carrying the listen's named frame, or its own Hand call, ended: its Hand window opens
                 auto& hl = *hand_listen_;
                 const std::int64_t a = n_ + static_cast<std::int64_t>(n) + static_cast<std::int64_t>(std::nearbyint(tx_latency_ * config::FS));  // its end on air
                 hl.open = true;
@@ -987,9 +1100,14 @@ Engine::Done Engine::process(Block& b) {
                         + hand::slot_offset(*std::max_element(hl.channels.begin(), hl.channels.end()));
                 hand_hold_ = static_cast<double>(hl.hi) / config::FS;
             }
+            if (closing_ && sent == closing_) {
+                closing_.reset();
+                peer_id_hold_ = now() + static_cast<double>(n) / config::FS + PEER_ID_HOLD_S;
+            }
             if (!tx_kiss_) {  // a Hand or broadcast burst is not the session's: no reply timer, no tx_end_
                 tx_end_ = now() + static_cast<double>(n) / config::FS;  // the reply/missed-burst accounting's
                 session_->on_tx_end(sent, tx_end_.value());
+                slot_.late = session_->reply_late();
                 expect_reply();  // with the reset below
                 watch_nods(n_ + static_cast<std::int64_t>(n));
             }
@@ -1020,7 +1138,7 @@ void Engine::preview_dropped() {
 // handed on. A new lock (a new burst, or a superseding one) starts over.
 void Engine::preview() {
     const auto& p = receiver_.pending();
-    if (!p) return;
+    if (!p || p->call()) return;  // (a Hand call has no codewords to show)
     if (preview_.start != p->start()) {
         preview_ = {};
         preview_.start = p->start();
@@ -1091,6 +1209,14 @@ void Engine::hear(std::vector<receiver::Receiver::Item>& items, double t) {
                 log_write(LOG, DEBUG, format("RX header %s x%d: %s lock, score %.2f, start %lld, cfo %.2f",
                                             spec_name(h->header).c_str(), h->header.n_cw(), lock_kind(h->header),
                                             h->header.score(), static_cast<long long>(h->header.start()), h->header.cfo()));
+            if (h->header.call()) {  // engine.py's _hear_call
+                const double start = t - static_cast<double>(h->stream_end - h->header.head().value()) / config::FS;
+                call_span_ = {start, start + static_cast<double>(h->header.end() - h->header.head().value()) / config::FS};
+                noise_.mark(call_span_.first, call_span_.second);
+                span_.reset();
+                pending_resolve();
+                continue;
+            }
             session_->on_header(spec_name(h->header), h->header.n_cw(), t);
             // the burst's span: its lead-in (the header's start, stream_end
             // samples ago being now, t) to its end (engine.py)
@@ -1143,7 +1269,8 @@ void Engine::hear(std::vector<receiver::Receiver::Item>& items, double t) {
         receiver::BurstEvent ev = std::holds_alternative<receiver::DecodeRequest>(it)
                                  ? receiver::decode(std::move(std::get<receiver::DecodeRequest>(it)), accept_)
                                  : std::move(std::get<receiver::BurstEvent>(it));
-        hear_burst(ev, t);
+        if (ev.header.call()) hear_call(ev, t);
+        else hear_burst(ev, t);
     }
     // again after them: a CONNECT / CONNECT_ACK heard here connects the session (no 20 ms lag)
     band_search_.store(front::enabled() && session_->band_search(), std::memory_order_relaxed);
@@ -1206,12 +1333,13 @@ void Engine::missed_energy() {
 
 // -- Hand bursts (engine.py's hand_send, hand_listen, _hand_collect, _hand_decode) --------
 
-void Engine::hand_send(int ref, int tag, double d_s, int channel, std::uint64_t payload) {
+void Engine::hand_send(int ref, int tag, double d_s, int channel, std::uint64_t payload, bool wide) {
     const auto it = hand_refs_.find(ref);
     if (it == hand_refs_.end()) throw std::invalid_argument("no ref " + std::to_string(ref));
     if (hand_tx_) throw std::invalid_argument("a Hand is already waiting");
     overhear_end();  // my own Hand takes precedence over a bystander's window
-    if (channel < 0 || channel >= hand::N_CHANNELS || tag < 0 || tag > 255) throw std::invalid_argument("bad channel or tag");
+    const hand::Form& form = hand::form_for(wide);
+    if (channel < 0 || channel >= form.n_channels || tag < 0 || tag > 255) throw std::invalid_argument("bad channel or tag");
     if (!(d_s > 0 && d_s < HAND_ARM_EXPIRE_S)) throw std::invalid_argument("bad delay");
     if (hand::FM && ptt_delay_ > hand::ptt_max_samples())
         throw std::invalid_argument("PTT delay over the slot's budget");  // my carrier would cover the slot before
@@ -1220,15 +1348,17 @@ void Engine::hand_send(int ref, int tag, double d_s, int channel, std::uint64_t 
                        + hand::slot_offset(channel);
     if (first < n_) throw std::invalid_argument("the slot has passed");
     std::vector<double> audio(static_cast<std::size_t>(ptt_delay_), 0.0);
-    const auto x = tone_scale(hand::tx_audio(tag, payload, channel, it->second.cfo));
+    const auto x = tone_scale(hand::tx_audio(tag, payload, channel, it->second.cfo, form));
     audio.insert(audio.end(), x.begin(), x.end());
-    hand_tx_ = HandTx{first, std::move(audio), channel};
+    hand_tx_ = HandTx{first, std::move(audio), channel,
+                      std::make_shared<const TxBurst>(TxBurst{.submode = "hand", .hand = SentHand{channel, tag, payload, wide}})};
 }
 
-void Engine::hand_listen(double d_s, int tag, int ack, const std::vector<int>& channels) {
+void Engine::hand_listen(double d_s, int tag, int ack, const std::vector<int>& channels, bool wide) {
     if (tag < 0 || tag > 255 || ack < 0 || ack > 0xFFFF) throw std::invalid_argument("bad tag");
     if (!(d_s >= HAND_MIN_D_S && d_s < HAND_ARM_EXPIRE_S)) throw std::invalid_argument("bad delay");
-    if (channels.empty() || std::any_of(channels.begin(), channels.end(), [](int c) { return c < 0 || c >= hand::N_CHANNELS; }))
+    const hand::Form& form = hand::form_for(wide);
+    if (channels.empty() || std::any_of(channels.begin(), channels.end(), [&](int c) { return c < 0 || c >= form.n_channels; }))
         throw std::invalid_argument("bad channels");
     std::vector<int> uniq;  // listed twice: decoded once
     for (const int c : channels)
@@ -1236,14 +1366,32 @@ void Engine::hand_listen(double d_s, int tag, int ack, const std::vector<int>& c
     overhear_end();  // my own window takes precedence over a bystander's
     if (hand_listen_) throw std::invalid_argument("a Hand window is already waiting");  // its round still owes a HAND END
     hand_listen_ = HandListen{.d = static_cast<std::int64_t>(std::nearbyint(d_s * config::FS)), .tag = tag, .ack = ack,
-                              .channels = std::move(uniq), .armed = n_};
+                              .channels = std::move(uniq), .form = &form, .armed = n_};
 }
 
-void Engine::hand_overhear(int ref, double d_s, const std::vector<int>& channels) {
+void Engine::hand_call(double d_s, int tag, int channels, int client, const std::string& form, int cap, bool wide) {
+    if (!front::enabled()) throw std::invalid_argument("no Hand calls on FM");
+    if (!handcall::form(form)) throw std::invalid_argument("bad form");
+    auto b = std::make_shared<TxBurst>();
+    b->submode = handcall::NAME;
+    b->cap = cap;
+    b->call_payload = handcall::pack(call_, tag, d_s, channels, client, wide);
+    b->call_form = form;
+    overhear_end();
+    if (hand_listen_) throw std::invalid_argument("a Hand window is already waiting");
+    std::vector<int> ch(static_cast<std::size_t>(channels));
+    for (int i = 0; i < channels; ++i) ch[static_cast<std::size_t>(i)] = i;
+    const double d = handcall::unpack(b->call_payload)->delay_s;
+    hand_listen_ = HandListen{.d = static_cast<std::int64_t>(d * config::FS), .tag = tag, .ack = -1, .channels = std::move(ch),
+                              .form = &hand::form_for(wide), .armed = n_, .call = std::move(b)};
+}
+
+void Engine::hand_overhear(int ref, double d_s, const std::vector<int>& channels, bool wide) {
     const auto it = hand_refs_.find(ref);
     if (it == hand_refs_.end()) throw std::invalid_argument("no ref " + std::to_string(ref));
     if (!(d_s > 0 && d_s < HAND_ARM_EXPIRE_S)) throw std::invalid_argument("bad delay");
-    if (channels.empty() || std::any_of(channels.begin(), channels.end(), [](int c) { return c < 0 || c >= hand::N_CHANNELS; }))
+    const hand::Form& form = hand::form_for(wide);
+    if (channels.empty() || std::any_of(channels.begin(), channels.end(), [&](int c) { return c < 0 || c >= form.n_channels; }))
         throw std::invalid_argument("bad channels");
     if (hand_listen_) throw std::invalid_argument("a Hand window is already waiting");
     const auto a = static_cast<std::int64_t>(std::nearbyint(it->second.end * config::FS));
@@ -1255,7 +1403,8 @@ void Engine::hand_overhear(int ref, double d_s, const std::vector<int>& channels
     for (const int c : channels)
         if (std::find(uniq.begin(), uniq.end(), c) == uniq.end()) uniq.push_back(c);
     const std::int64_t span = hand::slot_offset(*std::max_element(uniq.begin(), uniq.end()));
-    hand_listen_ = HandListen{.d = d, .tag = -1, .ack = -1, .channels = std::move(uniq), .armed = n_, .open = true, .passive = true,
+    hand_listen_ = HandListen{.d = d, .tag = -1, .ack = -1, .channels = std::move(uniq), .form = &form, .armed = n_,
+                              .open = true, .passive = true,
                               .lo = a + d - hand::SEARCH_SAMPLES, .hi = a + d + hand::SEARCH_SAMPLES + hand::LEN_SAMPLES + span,
                               .anchor = a};
     auto& hl = *hand_listen_;
@@ -1314,6 +1463,18 @@ std::optional<std::pair<std::int64_t, int>> Engine::hand_tx() const {
     return std::make_pair(hand_tx_->first, hand_tx_->channel);
 }
 
+std::vector<kisslink::RxBurst> Engine::take_kiss_bursts() {
+    const auto starts = std::exchange(kiss_rx_modes_, {});
+    auto frames = take_kiss_rx();
+    std::vector<kisslink::RxBurst> out;
+    for (std::size_t k = 0; k < starts.size(); ++k) {
+        const auto first = frames.begin() + static_cast<std::ptrdiff_t>(starts[k].first);
+        const auto last = k + 1 < starts.size() ? frames.begin() + static_cast<std::ptrdiff_t>(starts[k + 1].first) : frames.end();
+        out.push_back({starts[k].second, {std::make_move_iterator(first), std::make_move_iterator(last)}});
+    }
+    return out;
+}
+
 std::vector<std::string> Engine::take_hand_events() {
     std::lock_guard lock(hand_mu_);
     return std::exchange(hand_out_, {});
@@ -1353,11 +1514,15 @@ void Engine::hand_collect(std::span<const double> x) {
 void Engine::hand_close() {
     HandListen done = std::move(*hand_listen_);
     hand_listen_.reset();
+    // a heard call's window as well: a bystander's (any tag, false Hands among them) leaves it to call_window_'s read
+    const bool same = call_window_ && done.lo < call_window_->hi && call_window_->lo < done.hi;
+    const bool show = on_hands_ && !(same && done.passive);
+    if (same && !done.passive) call_window_.reset();
     if (hand_thread_.joinable()) hand_thread_.join();  // the last round's: long done (a round is 10 s+)
     // off the session stage: ~0.4 s of CPU for 40 channels on a desktop, under half that
     // with ROUND_CHEAP. A decoder throw costs the round, not the station.
     const hand::Round round = hand_round == "cheap" ? hand::ROUND_CHEAP : hand::ROUND_FULL;  // fixed at the window's close
-    hand_thread_ = std::thread([this, w = std::move(done), round] {
+    hand_thread_ = std::thread([this, w = std::move(done), round, show] {
         std::vector<std::string> lines;
         const std::int64_t nominal = w.anchor + w.d - w.first;
         std::vector<int> channels;  // a slot that lies before the capture: no decode (a search past the head reads zeros)
@@ -1365,9 +1530,11 @@ void Engine::hand_close() {
                      [&](int c) { return nominal + hand::slot_offset(c) >= 0; });
         if (!channels.empty())
             try {
-                for (const auto& r : hand::decode_window(w.buf, w.tag, channels, nominal, round))
+                auto hands = hand::decode_window(w.buf, w.tag, channels, nominal, round, *w.form);
+                for (const auto& r : hands)
                     lines.push_back(format("HAND %d %016llx %.1f %.0f", r.c, static_cast<unsigned long long>(r.payload), r.snr, r.dt_ms)
                                     + (w.tag < 0 ? " " + std::to_string(r.tag) : ""));
+                if (show) on_hands_({.tag = w.tag, .wide = w.form == &hand::WIDE, .hands = std::move(hands)});
             } catch (const std::exception& e) {
                 log_write(LOG, 40, format("hand decode failed: %s", e.what()));
                 lines.clear();
@@ -1377,6 +1544,27 @@ void Engine::hand_close() {
         lines.emplace_back("HAND END");
         for (auto& l : lines) hand_event(std::move(l));
     });
+}
+
+CallWindow::CallWindow(handcall::Call c, std::int64_t end) : call(std::move(c)) {
+    lo = end + static_cast<std::int64_t>(std::nearbyint(call.delay_s * config::FS)) - hand::SEARCH_SAMPLES;
+    hi = lo + hand::WINDOW_SAMPLES;
+}
+
+HandRound CallWindow::round(std::vector<double> audio, hand::Round grid) const {
+    return {.tag = call.tag, .wide = call.wide, .audio = std::move(audio), .channels = call.channels,
+            .nominal = hand::SEARCH_SAMPLES, .grid = grid};
+}
+
+void Engine::call_window_check(std::int64_t end) {
+    if (!call_window_ || end < call_window_->hi) return;
+    const CallWindow w = *std::exchange(call_window_, std::nullopt);
+    const auto H = static_cast<std::int64_t>(hist_.size());
+    if (!on_hands_ || end - w.lo > H) return;  // (a transmission of mine ran on: it is gone from the ring)
+    std::vector<double> x;
+    x.reserve(static_cast<std::size_t>(w.hi - w.lo));
+    for (std::int64_t i = w.lo; i < w.hi; ++i) x.push_back(hist_[static_cast<std::size_t>(i % H)]);
+    on_hands_(w.round(std::move(x), hand_round == "cheap" ? hand::ROUND_CHEAP : hand::ROUND_FULL));
 }
 
 // Where the peer may nod after my burst that ended at sample `end` (engine.py _watch_nods): its reply in the
@@ -1553,9 +1741,11 @@ void Engine::hear_burst(receiver::BurstEvent& ev, double t) {
         const double end = span ? span->end : t;
         const double cfo = !r ? ev.header.cfo() : r->cpm ? r->cpm->cfo : r->ofdm ? r->ofdm->cfo : 0.0;
         const double snr_ = meas ? meas->snr_est : span ? span_snr(*span).value_or(NAN) : NAN;
-        hand_refs_[++hand_ref_n_] = {end, cfo, snr_};
-        if (hand_refs_.size() > HAND_REFS_KEPT) hand_refs_.erase(hand_refs_.begin());
-        hand_event(format("REF %d %.2f %.1f %.1f%s", hand_ref_n_, end, cfo, snr_, r ? "" : " LOST"));
+        add_ref(end, cfo, snr_, !r);
+        if (meas) {
+            if (heard_.size() >= 1000) heard_.erase(heard_.begin());  // take_heard: a bare Engine with no host to drain it
+            heard_.emplace_back(spec_name(ev.header), snr_);
+        }
     }
     if (!r) {
         if (log_enabled(LOG, INFO))
@@ -1582,6 +1772,7 @@ void Engine::hear_burst(receiver::BurstEvent& ev, double t) {
     // the burst before KISS tries its keys on it (asked with or without KISS:
     // its decode comes first either way)
     const bool ours = session_->claims(rx);
+    if (!ours && aborted_disc(rx, t)) return;
     if (ours) {
         session_snr_ = meas->snr_est;
         // its start from my burst's end (the receiver was reset there): the expected slot learns
@@ -1593,6 +1784,7 @@ void Engine::hear_burst(receiver::BurstEvent& ev, double t) {
     }
     if (cfg_.kiss && !ours) {
         if (auto frames = cfg_.kiss->on_burst(*r, rx)) {  // a broadcast burst: not the session's
+            if (!frames->empty()) kiss_rx_modes_.emplace_back(kiss_rx_.size(), std::string(r->mode().name));
             kiss_rx_.insert(kiss_rx_.end(), std::make_move_iterator(frames->begin()), std::make_move_iterator(frames->end()));
             return;
         }
@@ -1612,39 +1804,98 @@ void Engine::hear_burst(receiver::BurstEvent& ev, double t) {
     session_->on_rx(rx, t);
 }
 
+int Engine::add_ref(double end, double cfo, double snr, bool lost) {
+    hand_refs_[++hand_ref_n_] = {end, cfo, snr};
+    if (hand_refs_.size() > HAND_REFS_KEPT) hand_refs_.erase(hand_refs_.begin());
+    hand_event(format("REF %d %.2f %.1f %.1f%s", hand_ref_n_, end, cfo, snr, lost ? " LOST" : ""));
+    return hand_ref_n_;
+}
+
+// A Hand call heard (engine.py's _hear_call): REF, then CALL id call tag d n client [WIDE], and nothing of mine outside
+// a session (but a Hand) till the window it opens is over, HAND CANCEL or not. Lost: REF ... LOST.
+void Engine::hear_call(const receiver::BurstEvent& ev, double t) {
+    const auto c = ev.call ? handcall::unpack(ev.call->payload) : std::nullopt;
+    const auto& g = front::floor_grid();
+    const double snr = c ? ev.call->snr_est
+                         : noise_.span_snr_db(noise_.span_spectra(call_span_.first, call_span_.second), g.f0 - g.rate / 2,
+                                              g.f0 + (g.m - 0.5) * g.rate).value_or(NAN);
+    const int ref = add_ref(call_span_.second, ev.header.cfo(), snr, !c);
+    if (rec_)
+        rec_->event("hand_call", {{"t", json_num(rec_->t(t))}, {"cfo", json_num(ev.header.cfo())}, {"score", json_num(ev.header.score())},
+                                  {"snr", json_num(snr)},
+                                  {"payload", ev.call ? json_str(format("%016llx", static_cast<unsigned long long>(ev.call->payload))) : "null"}});
+    if (on_call_) on_call_({c, snr});
+    if (!c) {
+        log_write(LOG, INFO, format("RX hand call: header heard (score %.2f), burst lost", ev.header.score()));
+        return;
+    }
+    log_write(LOG, INFO, format("RX hand call from %s: tag %d, %d%s channel(s) in %.1f s", c->call.c_str(), c->tag, c->channels,
+                                 c->wide ? " WIDE" : "", c->delay_s));
+    hand_event(format("CALL %d %s %d %.1f %d %d%s", ref, c->call.c_str(), c->tag, c->delay_s, c->channels, c->client,
+                      c->wide ? " WIDE" : ""));
+    if (on_hands_) call_window_.emplace(*c, static_cast<std::int64_t>(std::nearbyint(call_span_.second * config::FS)));
+    call_hold_ = std::max(call_hold_, call_span_.second + c->delay_s + hand::SEARCH_S + hand::LEN_S);
+}
+
 // The queued KISS bursts if they may go now, back to back on one PTT (nothing is
 // heard between them); just the next while a HAND LISTEN waits for its frame's
 // burst to end. After waiting on BUSY, p-persistent slots; on a free channel at
-// once; BUSY holds it, but not past busy_limit_s of it unbroken.
-std::vector<TxBurstPtr> Engine::kiss_burst(std::int64_t k, bool busy) {
+// once; BUSY holds it, but not past busy_limit_s of it unbroken. A stated hold holds it to its end.
+std::vector<TxBurstPtr> Engine::kiss_burst(std::int64_t k, bool busy, bool stated) {
     auto& link = *cfg_.kiss;
     if (link.queue.empty()) {
         kiss_busy_ = 0;
         kiss_deferred_ = false;
         return {};
     }
-    if (busy) {
-        kiss_busy_ += k;
-        kiss_deferred_ = true;
-        if (static_cast<double>(kiss_busy_) < link.busy_limit_s * config::FS) return {};
-        log_write(LOG, WARNING, format("KISS: BUSY for %.0f s, sending anyway", static_cast<double>(kiss_busy_) / config::FS));
-    } else {
-        kiss_busy_ = 0;
-        if (kiss_deferred_) {
-            if (n_ < kiss_slot_) return {};
-            if (rng_->uniform(0.0, 1.0) >= (link.persist + 1) / 256.0) {
-                kiss_slot_ = n_ + static_cast<std::int64_t>(link.slot_s * config::FS);
-                return {};
-            }
-        }
-    }
-    kiss_busy_ = 0;
-    kiss_deferred_ = false;
+    if (!clear(k, busy, stated)) return {};
     if (hand_listen_ && !hand_listen_->open) {
         if (auto b = link.next_burst()) return {b};
         return {};
     }
     return link.next_bursts();
+}
+
+// kiss_burst's channel access, for it and a Hand call: whether a burst that waits may go now.
+bool Engine::clear(std::int64_t k, bool busy, bool stated) {
+    static const kisslink::KissLink defaults;  // (no KISS: its settings)
+    const auto& link = cfg_.kiss ? *cfg_.kiss : defaults;
+    if (stated) {  // a stated hold (#507): to its end, whatever busy_limit_s says
+        kiss_busy_ = 0;
+        kiss_deferred_ = true;
+        return false;
+    }
+    if (busy) {
+        kiss_busy_ += k;
+        kiss_deferred_ = true;
+        if (static_cast<double>(kiss_busy_) < link.busy_limit_s * config::FS) return false;
+        log_write(LOG, WARNING, format("KISS: BUSY for %.0f s, sending anyway", static_cast<double>(kiss_busy_) / config::FS));
+    } else {
+        kiss_busy_ = 0;
+        if (kiss_deferred_) {
+            if (n_ < kiss_slot_) return false;
+            if (rng_->uniform(0.0, 1.0) >= (link.persist + 1) / 256.0) {
+                kiss_slot_ = n_ + static_cast<std::int64_t>(link.slot_s * config::FS);
+                return false;
+            }
+        }
+    }
+    kiss_busy_ = 0;
+    kiss_deferred_ = false;
+    return true;
+}
+
+// rx is a DISC for the session ABORT dropped: its DISC_ACK is queued there (Session::answer_disc). Not
+// once another session is under way, nor past its time (engine.py _aborted_disc)
+bool Engine::aborted_disc(ModemRx& rx, double t) {
+    if (!aborted_) return false;
+    if (t >= aborted_until_) {
+        aborted_.reset();
+        return false;
+    }
+    const auto st = session_->state;
+    return (st == SessionState::IDLE || st == SessionState::LISTEN || st == SessionState::CLOSED)
+           && aborted_->answer_disc(rx, t);
 }
 
 // A CQ frame (notified: CQFRAME call cap) or an ID frame (ID call key)? Then
@@ -1670,6 +1921,7 @@ bool Engine::cq(ModemRx& rx, const receiver::BurstEvent* ev) {
         if (const auto it = ext.find(T_ID); it != ext.end()) {
             const auto [call, key] = unpack_id(it->second);
             if (log_enabled(LOG, INFO)) log_write(LOG, INFO, format("RX ID %s (session %04x)", call.c_str(), key));
+            if (id_for_ && !id_due_ && key == id_for_->station->key) peer_id_hold_ = now() + PEER_ID_TAIL_S;  // the closed session's last
             events_.push_back("ID " + call + " " + std::to_string(key));
             return true;
         }
@@ -1705,6 +1957,11 @@ void Engine::start_tx(const std::vector<TxBurstPtr>& bursts, double t, const TxB
     for (const auto& b : bursts) {
         if (b->submode == "cw") {  // built at the bursts' peak; not the tx_audio seam's (a Python phy.tx_audio)
             add(tone_scale(cwid::audio(b->cw_text, b->cw_wpm)));
+            continue;
+        }
+        if (b->submode == handcall::NAME) {  // as a CW ID
+            add(tone_scale(handcall::tx_audio(b->call_payload, handcall::form(b->call_form).value(), b->cap)));
+            if (on_send_) on_send_(b);
             continue;
         }
         if (auto s = stream ? tx_stream(*b) : nullptr) {

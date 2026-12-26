@@ -33,13 +33,15 @@ inline constexpr double CPM_MAX_S = 24.0;  // ... but at most this long
 inline constexpr double T_RECOVER_S = TIMEOUT_S + 2 * 5.0;  // a timeout, a robust poll and its reply
 inline constexpr double LOST_LINK_COST_S = 300.0;
 inline constexpr double REPLY_HOLD_MARGIN_S = 0.5;
+// nods since the last measured burst before my reply asks for a non-CPM one (policy.py NOD_PROBE_AFTER, issue #460)
+inline constexpr int NOD_PROBE_AFTER = 3;
 inline constexpr double NOISE_RULE = 1.0;  // the noise rule's tail weight (policy.py NOISE_RULE)
 // the data ladder (policy.py): after LADDER_AFTER data bursts lost in a row,
 // data only in modes LADDER_STEP_DB more robust on every channel
 inline constexpr int LADDER_AFTER = 2;
 inline constexpr double LADDER_STEP_DB = 3.0;
 inline constexpr std::size_t ENERGY_HIST = 4;  // the energy inputs' window: the peer's last bursts
-// The CPM floor (policy.py CPM_FLOOR, default snr:-4:1): data in CPM modes only
+// The CPM floor (policy.py CPM_FLOOR; off by default, cpm_floor_on): data in CPM modes only
 // while the median snr_est of the peer's last CPM_FLOOR_HIST bursts is under
 // CPM_FLOOR_SNR_DB and their median spread_est at least CPM_FLOOR_SPREAD_HZ.
 inline constexpr std::size_t CPM_FLOOR_HIST = 3;
@@ -59,6 +61,10 @@ inline constexpr std::string_view ROBUST_FAST = config::PROFILE == "fm" ? ROBUST
 inline constexpr std::string_view ROBUST_WIDE = config::PROFILE == "fm" ? ROBUST_CONNECT : "fsk8w50-r1/2";
 inline constexpr int ROBUST_CONNECT_TRIES = 3;  // connect retries in ROBUST_CONNECT before ROBUST_WIDE ("RRRWW")
 inline constexpr double ROBUST_FAST_SPREAD_HZ = 6.0;
+// policy.py FAST_OFDM_*: OFDM data (LDPC) modes' P(usable) logit shifted while the
+// peer's median spread_est is at least FAST_OFDM_SPREAD_HZ (#368)
+inline constexpr double FAST_OFDM_SPREAD_HZ = 20.0;
+inline constexpr double FAST_OFDM_LOGIT = -4.0;
 struct Robust {
     std::string_view connect, fast;  // policy.py's ROBUST_CONNECT and ROBUST_FAST
     std::vector<std::string_view> connects;  // ROBUST_CONNECTS: the retries' modes ("RRRWW")
@@ -135,6 +141,8 @@ public:
     std::optional<Measured> measured;  // the peer's last burst
     std::string measured_band = "w";
     double measured_at = 0.0;
+    int nod_run = 0;  // nods heard since the last measured burst
+    int probe_next = NOD_PROBE_AFTER;  // nod_run at which my reply asks for a measured (non-CPM) one
     std::optional<std::string> heard;  // the submode of the peer's last burst
     // policy.py robust_mode: in a session, the robust control mode: robust().fast if the peer's last measured
     // spread_est says fast fading, else robust().connect
@@ -163,7 +171,7 @@ public:
     std::optional<double> heard_spread;  // the last burst's own spread_est; nullopt: unmeasured (weak_path)
     std::vector<double> energies;  // the peer's last ENERGY_HIST bursts' energy SNR, dB (policy.py)
     std::vector<double> snrs;  // the peer's last CPM_FLOOR_HIST bursts' snr_est (the CPM floor)
-    bool cpm_floor_on = true;  // DATA2G_CPM_FLOOR='' (Python, studies) turns it off
+    bool cpm_floor_on = false;  // policy.py CPM_FLOOR_DEFAULT None; on: DATA2G_CPM_FLOOR=snr:-4:1 (Python, studies)
 
     std::pair<std::string_view, int> choose(const StationView& st, int escalation) const;
     int next_capacity(const StationView& st) const;
@@ -176,6 +184,8 @@ public:
     double gap(const StationView& st) const {
         return st.tx_end ? *st.tx_end + REPLY_HOLD_MARGIN_S - measured_at : gap_s;
     }
+    // a nod of the peer's heard (policy.py GearShifter.observe_nod)
+    void observe_nod(double now);
     // the gate's model applies (policy.py GearShifter.gate)
     // 0 the installed model, 1 the gate's, 2 the fast region's
     int gate() const;
@@ -236,6 +246,7 @@ public:
     std::optional<Measured> last_measured() const override { return shifter.measured; }
     void update_measured(const Measured& m) override { shifter.update_measured(m); }
     void observe_energy(double snr_db, double now) override { shifter.observe_energy(snr_db, now); }
+    void observe_nod(double now) override { shifter.observe_nod(now); }
     std::optional<std::pair<std::string, double>> expected_reply() const override { return shifter.expected_reply(); }
     std::optional<int> next_capacity(const Station& st) const override { return shifter.next_capacity(view(st)); }
 };

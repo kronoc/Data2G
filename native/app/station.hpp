@@ -18,6 +18,7 @@
 // The transmit, capture and playback threads ask for real-time scheduling
 // (--realtime, app/realtime.hpp): they do a little work and block. The
 // engine and decode threads compute for long stretches and are left alone.
+// - the sound card's keepers (audio/keeper.hpp), one each way: they reopen a device that stops;
 // - the rig controller's worker (Hamlib), or the TCI client's (app/tci.hpp).
 // The Host (VARA semantics) lives on the session stage: the owner reaches it
 // with Engine::post(); what it says comes back as queued calls.
@@ -54,6 +55,7 @@ class QTcpSocket;
 #include "app/log.hpp"
 #include "app/options.hpp"
 #include "app/rx_plot.hpp"
+#include "audio/audio.hpp"
 
 namespace data2g {
 namespace arq {
@@ -111,11 +113,25 @@ struct BurstLogEntry {
     int decoded = 0, failed = 0;  // slots (Engine::set_on_decoded)
 };
 
+// The live sounding (Station::start_sounding), for its dialog or tab.
+struct SoundingStatus {
+    bool sending = false;
+    double elapsed_s = 0.0, total_s = 0.0;  // while sending
+    std::string refused;                    // why the last start was turned down; empty: it wasn't
+};
+
 struct AudioCounters {
     std::uint64_t overflows = 0, underruns = 0, late = 0, dropped = 0;
     double backlog_s = 0.0;
     std::uint64_t decode_dropped = 0;  // samples the decode worker's queue dropped (Engine::decode_dropped)
 };
+
+// The sound cards, for a settings dialog (built with audio). Throws if they can't be listed, or take too long to be:
+// a frozen sound server must not freeze the owner.
+struct AudioDevices {
+    std::vector<audio::DeviceInfo> inputs, outputs;
+};
+AudioDevices audio_devices();
 
 class Station {
 public:
@@ -149,6 +165,7 @@ public:
     bool ptt() const;  // the rig keyed (or, with no rig, would be)
     bool busy() const;  // the host's BUSY
     AudioCounters counters() const;
+    std::string audio_trouble() const;  // "audio input stopped, reopening", or empty: for the status line
     // The newest `n` samples (FS) the engine read, and how many it has read
     // in all (unchanged: nothing new).
     // `tx`: the newest block is our own TX audio (8 kHz, peak 1.0), not input.
@@ -163,6 +180,14 @@ public:
     // The operator's Abort: any session under way is dropped at once and the
     // command clients told DISCONNECTED (host::Host::abort_session).
     void abort_session();
+    // Over-the-air sounding (arq/sounding.hpp, docs/sounding.md), HF only: the sequence for `set` ("narrow", "wide",
+    // "all"), `rounds` times over, with the configured callsign, now or not at all (SoundingStatus::refused).
+    // `unkey`: PTT drops between its bursts, at least MIN_UNKEYED_S of each 1.1 s gap.
+    static constexpr double MIN_UNKEYED_S = 0.3;
+    void start_sounding(const std::string& set, int rounds, bool unkey);
+    void cancel_sounding();
+    SoundingStatus sounding() const;
+    double sounding_seconds(const std::string& set, int rounds) const;  // on the air, the PTT delay apart
     std::vector<monitor::Dump> take_dumps();  // since the last call (the newest 256 kept)
     // New settings without a restart, sessions and clients kept: true when
     // running and only LIVE_SETTINGS differ (app/settings.hpp); false: the
@@ -222,6 +247,7 @@ private:
     std::string mode_;  // session stage
     mutable std::mutex status_mu_;
     LinkStatus link_status_;
+    SoundingStatus sounding_;
     std::deque<BurstLogEntry> bursts_;
     BurstLogEntry reading_;  // heard, awaiting on_decoded; engine's thread
     std::optional<RxConstellation> constellation_;

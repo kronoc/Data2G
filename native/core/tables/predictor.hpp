@@ -44,6 +44,9 @@ extern const int OUTCOME_GATE_HIST;
 // The fast region's model (predictor.FAST_MODEL), in OUTCOME_MODES' order: median
 // spread_est at least FAST_SPREAD_HZ and snr_est in [FAST_SNR_LO_DB, FAST_SNR_HI_DB).
 extern const std::span<const OutcomeMember> OUTCOME_FAST_MEMBERS;
+// or a CNP (OUTCOME_FAST_MEMBERS then empty), its descriptor rows in OUTCOME_MODES' order
+extern const bool OUTCOME_FAST_IS_CNP;
+extern const CnpModel OUTCOME_FAST_CNP;
 extern const double OUTCOME_FAST_SPREAD_HZ, OUTCOME_FAST_SNR_LO_DB, OUTCOME_FAST_SNR_HI_DB;
 // whether each model takes the energy inputs (predictor.N_ENERGY)
 extern const bool OUTCOME_ENERGY, OUTCOME_GATE_ENERGY, OUTCOME_FAST_ENERGY;
@@ -66,7 +69,6 @@ struct AceGain {
     std::span<const double> g;
 };
 extern const std::span<const AceGain> ACE_GAIN;
-extern const std::span<const ModePeak> MODE_PEAK_DB_WIDE;  // the wide-bin grids' modes (generated/cpm_wide.cpp)
 extern const std::span<const std::string_view> OUTCOME_MODES, OUTCOME_BANDS;
 // The data ladder's robustness order (data2g/arq/policy.py MODE_THRESHOLDS):
 // per mode, its 10% codeword failure SNR (dB) on awgn, mpg, mpp, mpd.

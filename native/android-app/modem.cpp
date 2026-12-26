@@ -40,20 +40,21 @@ std::string clock_text(std::chrono::system_clock::time_point t) {
 std::string burst_line(const app::BurstLogEntry& b) {
     char snr[24] = "";
     if (b.snr_db) std::snprintf(snr, sizeof snr, ", SNR %.1f dB", *b.snr_db);
-    const std::string result = b.lost ? "lost"
-                               : b.decoded == 0 ? "undecoded"
-                               : b.failed ? "incomplete (" + std::to_string(b.n_cw - b.failed) + "/" + std::to_string(b.n_cw) + ")"
-                                          : "ok";
+    const std::string result = b.lost ? "Lost"
+                               : b.decoded == 0 ? "Undecoded"
+                               : b.failed ? "Incomplete data (" + std::to_string(b.n_cw - b.failed) + "/" + std::to_string(b.n_cw) + ")"
+                                          : "OK";
     return clock_text(b.when) + " heard " + b.mode + " x" + std::to_string(b.n_cw) + snr + ": " + result;
 }
 
 std::string link_text(const app::LinkStatus& l) {
     using arq::SessionState;
     switch (l.state) {
+        case SessionState::LISTEN: return "Listening";
         case SessionState::CONNECTING: return "Connecting to " + l.peer;
         case SessionState::CONNECTED: return "Connected to " + l.peer + " (BW" + arq::bw_name(std::clamp(l.cap, 0, 2)) + ")";
         case SessionState::DISCONNECTING: return "Disconnecting from " + l.peer;
-        default: return "Listening";
+        default: return "Not listening";  // idle, closed
     }
 }
 
@@ -64,7 +65,15 @@ app::Args load_args() {
     base.rig = false;       // a phone acoustically coupled, or VOX, has no rig to open
     base.realtime = false;  // RealtimeKit is Linux desktop; the Java audio threads ask Android instead
     QSettings s;
-    return app::load_settings(s, base);
+    app::Args a = app::load_settings(s, base);
+    // "None" (keying only) was Hamlib's dummy rig before rig::MODEL_NONE: the
+    // same thing now, as on the desktop. Nothing here offered the dummy itself.
+    if (a.rig_model == rig::MODEL_DUMMY) a.rig_model = rig::MODEL_NONE;
+    // Line keying's port is the USB serial device: the desktop's DTR/RTS port
+    // setting (app::check wants one with no serial CAT). The bridge keys it
+    // either way (rig/bridged.hpp).
+    if (a.ptt_method == "dtr" || a.ptt_method == "rts") a.ptt_device = a.rig_device;
+    return a;
 }
 
 std::string rig_connection() {
@@ -137,10 +146,11 @@ void Modem::start() {
     }
     const app::Args a = load_args();
     if (!a.mycall) return fail("set your callsign in Settings first");
-    if (const auto bad = app::check(a)) return fail(*bad);
-    // Hamlib's dummy accepts a PTT command and keys nothing.
-    if (a.rig && a.ptt_method == "cat" && a.rig_model == rig::MODEL_DUMMY)
+    if (a.rig && a.ptt_method == "cat" && a.rig_model == rig::MODEL_NONE)  // before check(), whose words are the CLI's
         return fail("CAT keying needs a radio: choose one in Settings");
+    if (a.rig && (a.ptt_method == "dtr" || a.ptt_method == "rts") && a.rig_device.empty())
+        return fail("line keying needs the USB serial device: choose one in Settings");
+    if (const auto bad = app::check(a)) return fail(*bad);
     station_ = std::make_unique<app::Station>(a);
 #ifdef DATA2G_HAVE_RIG
     // USB and Bluetooth radios through the loopback bridge (rig/bridged.hpp);
@@ -191,7 +201,7 @@ void Modem::poll() {
     const bool ptt = station_->ptt();
     if (ptt && !was_ptt_) add_log(clock_text(std::chrono::system_clock::now()) + " transmitting");
     was_ptt_ = ptt;
-    std::string s = ptt ? "Transmitting" : link_text(station_->link());
+    std::string s = link_text(station_->link());  // the header's TX lamp says when it transmits
     s += " · KISS " + std::to_string(a.kiss_port) + ", VARA " + std::to_string(a.command_port);
     set_status(std::move(s));
 }

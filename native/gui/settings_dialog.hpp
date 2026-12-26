@@ -6,14 +6,17 @@
 // Devices are stored by name, which select_device() matches as a
 // substring: indices renumber when a USB card comes or goes.
 //
-// The Station tab also sets data2g-web's password (app/web_password.hpp),
-// saved on OK when one is typed.
+// The Computer tab also sets data2g-web's password (app/web_password.hpp),
+// saved on OK when one is typed, and the GUI's own screen reader
+// announcements (Announce), which the main window saves: not an Arg.
 //
-// The Rig tab picks the radio interface first: a sound card and Hamlib, or
-// TCI; only that interface's settings show. Its Hamlib part is SSTVAE's
-// (WSJT-X's Radio tab): a model picker with search, the device and serial
-// fields only where the model's port type uses them, PTT method, and Test
-// CAT / Test PTT on a worker thread.
+// The Radio tab picks the radio interface first: a sound card, or TCI; only
+// that interface's settings show. With a sound card, CAT and PTT are two
+// choices: a rig (Hamlib; "None" first) and what keys (none, CAT, DTR/RTS,
+// a CM108), each showing only the fields it needs (rig/ptt_switch.hpp says
+// who keys). The CAT part is SSTVAE's (WSJT-X's Radio tab): a model picker
+// with search, the device and serial fields only where the model's port
+// type uses them, and Test CAT / Test PTT on a worker thread.
 #pragma once
 
 #include <QDialog>
@@ -24,6 +27,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QString;
 class QDoubleSpinBox;
 class QFormLayout;
 class QGroupBox;
@@ -35,6 +39,15 @@ class QSlider;
 class QSpinBox;
 
 namespace data2g::gui {
+
+// How much the main window tells screen readers unprompted
+// (docs/ui-guidelines.md section 3). Screen readers have no switch for one
+// app's announcements, so the app has one. SESSION: the link state and the
+// modem stopping, which are rare. ALL adds BUSY and TX, which change every
+// turn. Saved as "off", "session", "all".
+enum class Announce { OFF, SESSION, ALL };
+Announce announce_from(const QString& saved);  // anything else: SESSION, the default
+QString announce_name(Announce a);
 
 // app/settings.hpp's, under the GUI's names too.
 using app::load_settings;
@@ -50,28 +63,39 @@ public:
     SettingsDialog(const app::Args& a, const QStringList& inputs, const QStringList& outputs, bool running = false,
                    QWidget* parent = nullptr);
     void apply_to(app::Args& a) const;
+    void set_announce(Announce a);  // the main window's, shown on the Computer tab
+    Announce announce() const;
 
 private:
     QWidget* rig_tab(const app::Args& a, const QStringList& inputs, const QStringList& outputs);
     int rig_model() const;
+    QString picked_label() const;
+    void open_rig_search();
+    void close_rig_search(bool take_typed);  // take_typed: a whole name or number typed is a pick
+    bool eventFilter(QObject* o, QEvent* e) override;  // the rig box: when to do those
     void sync_rig();  // which rig fields show (model's port type) and are enabled (PTT method)
     void sync_interface();  // TCI or sound card + Hamlib: which boxes and audio rows show
     void test_rig(bool key_ptt);
+    void fill_cm108(const QString& current);
 
+    QComboBox* announce_;  // Announce, in its order
     app::Args base_;  // what apply_to keeps for fields the dialog doesn't show
-    QWidget *serial_row_, *serial_row2_, *lines_row_;
+    QWidget *serial_row_, *serial_row2_, *lines_row_, *hamlib_row_, *cm108_row_;
+    QLabel *dtr_label_, *rts_label_;
+    int picked_model_ = 0;  // the rig box's last pick: what a search in it still means
+    bool had_cat_ = false;  // sync_rig: the rig was None, or not, last time
     QLineEdit* mycall_;
     QComboBox* interface_;  // sound card + Hamlib (false) or TCI (true)
     QLineEdit* tci_host_;
-    QGroupBox *tci_box_, *hamlib_box_;
+    QGroupBox *tci_box_, *hamlib_box_, *ptt_box_;
     QFormLayout* audio_form_;
     QComboBox *input_, *output_, *rate_;
     QDoubleSpinBox* volume_;
     QSpinBox *ptt_on_, *ptt_off_, *ptt_gpio_, *tx_prebuffer_;
-    QFormLayout* rig_form_;
-    QCheckBox *rig_on_, *rig_debug_;
+    QFormLayout *rig_form_, *ptt_form_, *tx_form_;
+    QCheckBox* rig_debug_;
     QComboBox *rig_model_, *baud_, *data_bits_, *stop_bits_, *parity_, *handshake_, *dtr_, *rts_, *ptt_method_, *ptt_audio_,
-        *rig_mode_;
+        *rig_mode_, *cm108_;
     QLineEdit *rig_device_, *ptt_device_;
     QSpinBox *timeout_, *retries_;
     QDoubleSpinBox* poll_;
